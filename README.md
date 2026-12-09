@@ -32,6 +32,9 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - `s3p_to_s2p.py` – converts a 3-port Touchstone file to 2-port
 - `rf_viewer.ico` – icon
 
+## Start
+Double-click `run_rf_viewer.bat`: it runs `git pull` and then starts the viewer (a result file can be dropped on it).
+
 ## Working with this repository
 Raise `VERSION` in `rf_viewer.py` on every change, then:
 ```
