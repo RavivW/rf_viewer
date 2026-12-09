@@ -1,0 +1,3104 @@
+"""
+RF results viewer: XY plots (dB / phase / ...) and Smith chart, with easy zooming and markers.
+
+Reads
+  * Qucs-S result files (.dat) and QSPICE result files (.qraw)
+  * CSV / text files, e.g. openEMS results exported with numpy / Octave
+
+Requirements (once, while online):
+    pip install matplotlib numpy        (tkinter ships with the normal Python installer)
+
+Usage:
+    python rf_viewer.py                   -> file-open dialog
+    python rf_viewer.py results.csv       -> open this file directly
+
+CSV layout (auto-detected; comma / semicolon / tab / space separated, '#' comment lines allowed)
+    first column                 frequency (or time). Unit taken from the header ("f [GHz]", "freq_MHz")
+                                 or chosen in the "X unit" box (default Hz)
+    header row (optional)        e.g.   freq,Re(S11),Im(S11),Re(S21),Im(S21)
+    complex pairs recognised     Re/Im ("S11_re","S11_im"), dB/deg ("S11_dB","S11_deg"), mag/phase
+    complex numbers in one cell  "0.5+0.3j" are also accepted
+    any other numeric column     shown as a real variable (e.g. voltage/current vs time)
+  Example from Python (openEMS):
+    np.savetxt("s11.csv", np.c_[f, s11.real, s11.imag], delimiter=",", header="f,Re(S11),Im(S11)")
+
+XY tab, "XY graphs (stacked)": tick any combination of dB, Magnitude, Phase, Group delay (-dphi/domega),
+    Real, Imag - each ticked item is its own graph, all sharing one X axis (default for complex data:
+    dB + Phase). Group delay needs complex data versus frequency.
+Time-domain (TRAN) data: the menus switch automatically (no dB/phase/Smith options): all test points are shown on
+    one graph ("Overlay") or one graph each ("Stacked"); a table lists min / max / pk-pk / mean / RMS of the
+    visible time window and follows your zoom; click two points to read dt, 1/dt and dV.
+FFT (TRAN, button in the time-domain bar): spectrum of the selected curves over the visible time window, window
+    functions, THD and harmonics (dBc); handles the simulator's non-uniform time steps.
+Live files: a file the simulator is still writing is read with retries, unwritten zero records are cut off, and
+    "Auto reload" re-reads the file whenever it changes.
+Legend: "Outside right" (default) keeps the curve names beside the graphs, on every tab (XY, Smith, stacked TRAN,
+    FFT window); "Inside" puts it in the graph; "Hidden".
+    The legend can be dragged with the mouse.
+Y axes: "Separate Y axis for V / I" puts currents on a right-hand axis and voltages on the left when both are shown
+    (AC panels and TRAN overlay); wheel zoom, markers and cursors work on both axes.
+Math (button under the variable list): new variables from expressions, e.g.  V(ot)-V(oi),  V(ot)/V(oi),  I(R1)*1k,
+    db(V(ot)/V(oi)),  integ(I(C1)),  rms(V(ot)).  Each .step run is calculated separately.  "Remove math" deletes it.
+Noise (QSPICE .noise): put cursors A and B -> the table column "Noise A→B (rms)" gives sqrt(integral of the
+    spectral density between A and B) in volts rms; variables "... [cum rms]" plot the running integral versus frequency.
+QSPICE (.qraw): AC, TRAN, NOISE and .step runs (every step becomes its own curve, labelled e.g. "V(ot) [RA=2000]");
+    currents defined by ".alias I(R1) (0.001mho*V(a,b))" are computed; noise also gets "... [rtHz]" (V/sqrt(Hz)) variables.
+Open dialog: shows *.dat, *.ngspice (e.g. "name.dat.ngspice"), *.csv and *.txt without switching to "All files";
+    the format is detected from the file content, not from the extension.
+
+Controls (both tabs)
+    Mouse wheel          zoom in/out around the pointer (XY tab: Ctrl = X only, Shift = Y only; or the "Wheel zoom" selector)
+    Toolbar magnifier    drag a rectangle to zoom to it;  cross-arrows = pan;  house = full view
+    Left click           place a marker on the nearest point (when no toolbar tool is active)
+Smith tab
+    "Smith input" says what the selected variables are: Gamma (S-parameters), Z [ohm] or Y [S];
+    Z / Y are converted with the chosen Z0.  "Auto (by name)" (default) treats s_1_1 / S[1,1] as Gamma and
+    converts y_* / z_* (Y[1,1], Z11 ...) each with its own formula.  Markers show f, Gamma, |Gamma|, VSWR, Z and Y.
+    "Smith grid": Auto (Y parameters -> admittance grid, S / Z -> impedance grid), Z, Y or Both.  With both grids the
+    impedance grid is red and its curves solid, the admittance grid blue and its curves dashed; every curve's legend
+    entry says "[Z grid]" or "[Y grid]".  "Smith chart per S / Y / Z": one chart per family, each with its own grid.
+    Positions are always the true Gamma: a short (Z = 0, Y = ∞) is the left edge on both grids.
+Port loads (button under the variable list): connect real loads (R, L, C, series / parallel, open, short) to any port of
+    an S-parameter file AFTER the simulation, optionally with a 1 V AC source (ideal or with a source impedance) at one
+    port.  New variables PREFIX_Sij, PREFIX_Zinj and, with a source, PREFIX_Vk (voltage / source voltage), PREFIX_Iin,
+    PREFIX_Zsrc.  The port reference impedances are read from NAME.sNp next to NAME_results.csv ([Reference]).
+XY tab, "Separate S / Y / Z graphs" (default on): when S, Y and Z parameters are selected together, each family gets
+    its own graph (per ticked panel) with its own scale and unit: S dimensionless, Z in Ω, Y in S (e.g. "20 mS").
+"""
+import os
+import re
+import sys
+
+import numpy as np
+from matplotlib.figure import Figure
+from matplotlib.ticker import EngFormatter, LogFormatter, LogLocator, Locator
+
+STACKED = "Stacked dB+Phase+GD"
+PANEL_CHOICES = [("dB", "dB"), ("Magnitude", "Magnitude"), ("Phase [deg]", "Phase"),
+                 ("Group delay", "Group delay"), ("Real", "Real"), ("Imag", "Imag")]
+SMITH_KINDS = ["Auto (by name)", "Γ (S-parameter)", "Z [ohm]", "Y [S]"]
+FAMILY_UNITS = {"S": "", "Y": "S", "Z": "Ω"}      # unit of the linear values (Magnitude / Real / Imag)
+_FAMILY_RE = re.compile(r"^([syz])(?:_\d+_\d+|\[\s*\d+\s*,\s*\d+\s*\]|\d\d)$", re.IGNORECASE)
+
+
+def rf_family(name):
+    """'S', 'Y' or 'Z' for network parameters recognised by name (ac.s_1_1, S[2,1], y_1_1, Z11 ...), else None."""
+    base = re.sub(r"\s*\[[^\]]*=.*\]$", "", name.strip())      # drop a step tag like "[RA=1k]"
+    base = base.rsplit(".", 1)[-1]
+    m = _FAMILY_RE.match(base)
+    return m.group(1).upper() if m else None
+X_UNITS = {"Auto": None, "Hz": 1.0, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9, "THz": 1e12}
+
+_UNS = r"(?:\d+\.?\d*|\.\d+|nan|inf)(?:[eE][+-]?\d+)?"
+_CPLX = re.compile(rf"^([+-]?{_UNS})([+-])j({_UNS})$", re.IGNORECASE)
+
+
+# --------------------------------------------------------------------------- data model
+class QucsData:
+    """indeps: name -> 1-D array;  deps: name -> (list of indep names, array)"""
+
+    def __init__(self):
+        self.indeps = {}
+        self.deps = {}
+        self.density = set() # names of noise spectral densities in V^2/Hz (for the band-noise integral)
+        self.noise = False
+        self.op = None       # operating-point file: [(name, value, type), ...] (nothing to plot)
+        self.kinds = {}      # name -> "voltage" | "current" (decides the left / right Y axis)
+        self.custom = set()  # names of variables created with the Math window
+        self.suggest = []    # names the file itself suggests to plot (QSPICE "Plot Suggestion")
+        self.stepped = False
+        self.curves = {}     # optional: name -> [(label, x, y), ...] (stepped files whose steps have their own X)
+
+
+def plottable_names(data):
+    return [n for n, (dep_on, _) in data.deps.items()
+            if dep_on and all(k in data.indeps for k in dep_on)]
+
+
+# --------------------------------------------------------------------------- Qucs .dat
+def _parse_qucs_value(tok):
+    try:
+        return float(tok)
+    except ValueError:
+        m = _CPLX.match(tok)
+        if not m:
+            raise ValueError(f"Cannot parse number: {tok!r}")
+        im = float(m.group(3))
+        return complex(float(m.group(1)), -im if m.group(2) == "-" else im)
+
+
+def _to_array(tokens):
+    vals = [_parse_qucs_value(t) for t in tokens]
+    if any(isinstance(v, complex) for v in vals):
+        return np.array(vals, dtype=complex)
+    return np.array(vals, dtype=float)
+
+
+def parse_qucs_dat(path):
+    data = QucsData()
+    kind, name, dep_on, buf = None, None, [], []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("</"):
+                if kind == "indep":
+                    data.indeps[name] = _to_array(buf)
+                elif kind == "dep":
+                    data.deps[name] = (dep_on, _to_array(buf))
+                kind, buf = None, []
+            elif line.startswith("<indep"):
+                parts = line.strip("<>").split()
+                kind, name, buf = "indep", parts[1], []
+            elif line.startswith("<dep"):
+                parts = line.strip("<>").split()
+                kind, name, dep_on, buf = "dep", parts[1], parts[2:], []
+            elif line.startswith("<"):
+                continue  # header line, e.g. <Qucs Dataset 0.0.19>
+            elif kind:
+                buf.extend(line.split())
+    return data
+
+
+# --------------------------------------------------------------------------- CSV / text
+_UNIT_RE = re.compile(r"(?<![A-Za-z])(thz|ghz|mhz|khz|hz)(?![A-Za-z])", re.IGNORECASE)
+_UNIT_MULT = {"thz": 1e12, "ghz": 1e9, "mhz": 1e6, "khz": 1e3, "hz": 1.0}
+_DEC_COMMA = re.compile(r"^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$")
+
+_RE_TOK, _IM_TOK = {"re", "real"}, {"im", "imag", "imaginary"}
+_MAG_TOK, _DB_TOK = {"mag", "abs", "magnitude", "lin"}, {"db"}
+_PH_TOK = {"ph", "phase", "ang", "angle", "deg", "arg"}
+
+
+def _cell(tok):
+    t = tok.strip().strip('"').strip("'")
+    if t == "":
+        return np.nan
+    try:
+        return float(t)
+    except ValueError:
+        pass
+    t2 = t.replace(" ", "").replace("(", "").replace(")", "").replace("i", "j").replace("I", "j")
+    try:
+        return complex(t2)
+    except ValueError:
+        return np.nan
+
+
+def _is_num(tok):
+    t = tok.strip().strip('"').strip("'")
+    if t == "":
+        return True
+    try:
+        float(t)
+        return True
+    except ValueError:
+        pass
+    try:
+        complex(t.replace(" ", "").replace("(", "").replace(")", "").replace("i", "j"))
+        return True
+    except ValueError:
+        return False
+
+
+def _split(line, delim):
+    toks = line.split() if delim is None else [t.strip() for t in line.split(delim)]
+    if delim != ",":
+        toks = [t.replace(",", ".") if _DEC_COMMA.match(t) else t for t in toks]
+    return toks
+
+
+def _canon(name):
+    """'S11_re' -> ('S11_#', 're'); 'Re(S11)' -> ('#_S11', 're'); 'dB(S11)' -> ('#_S11', 'db')"""
+    out, role = [], None
+    for t in (t for t in re.split(r"[^A-Za-z0-9]+", name) if t):
+        low = t.lower()
+        r = ("re" if low in _RE_TOK else "im" if low in _IM_TOK else "db" if low in _DB_TOK
+             else "mag" if low in _MAG_TOK else "ph" if low in _PH_TOK else None)
+        if r:
+            role = r
+            out.append("#")
+        else:
+            out.append(t)
+    return "_".join(out), role
+
+
+def parse_csv(path, x_unit="Auto"):
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        lines = [ln.rstrip("\r\n") for ln in f]
+    comments, body = [], []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if s[0] in "#%!" or s.startswith("//"):
+            if not body:
+                comments.append(s.lstrip("#%!/ ").strip())
+            continue
+        body.append(s)
+    if not body:
+        raise ValueError("The file contains no data rows.")
+
+    first = body[0]
+    delim = next((d for d in (";", "\t", ",") if d in first), None)
+    toks0 = _split(first, delim)
+    header = None
+    if not all(_is_num(t) for t in toks0):
+        header, body = toks0, body[1:]
+    elif comments:
+        cand = _split(comments[-1], delim)
+        if len(cand) == len(toks0) and not all(_is_num(t) for t in cand):
+            header = cand
+
+    rows = [_split(s, delim) for s in body]
+    if not rows:
+        raise ValueError("The file contains a header but no data rows.")
+    counts = {}
+    for r in rows:
+        counts[len(r)] = counts.get(len(r), 0) + 1
+    ncols = max(counts, key=counts.get)
+    rows = [r for r in rows if len(r) == ncols]
+
+    names = [f"col{j + 1}" for j in range(ncols)]
+    if header:
+        for j in range(min(ncols, len(header))):
+            if header[j].strip():
+                names[j] = header[j].strip().strip('"')
+
+    cols = []
+    for j in range(ncols):
+        vals = [_cell(r[j]) for r in rows]
+        cplx = any(isinstance(v, complex) for v in vals)
+        cols.append(np.array(vals, dtype=complex if cplx else float))
+
+    # --- X column
+    xi = next((j for j, n in enumerate(names) if re.search(r"(?i)freq|^time", n)), None)
+    if xi is None:
+        xi = next((j for j, n in enumerate(names) if n.strip().lower() in ("f", "t")), 0)
+    xraw = names[xi]
+    m = _UNIT_RE.search(xraw)
+    is_freq = bool(re.search(r"(?i)freq", xraw)) or m is not None or xraw.strip().lower() == "f"
+    if x_unit == "Auto":
+        mult = _UNIT_MULT[m.group(1).lower()] if m else 1.0
+    else:
+        mult = X_UNITS[x_unit]
+    if is_freq or x_unit != "Auto":
+        xname = "frequency"
+    elif re.match(r"(?i)^(time|t)\b", xraw.strip()):
+        xname = "time"
+    else:
+        xname = xraw
+    x = np.real(cols[xi]) * mult
+
+    data = QucsData()
+    data.indeps[xname] = x
+
+    # --- complex pairs
+    groups = {}
+    for j, n in enumerate(names):
+        if j == xi:
+            continue
+        key, role = _canon(n)
+        if role:
+            groups.setdefault(key, {})[role] = j
+    used = {xi}
+    for key, roles in groups.items():
+        if "re" in roles and "im" in roles:
+            z = np.real(cols[roles["re"]]) + 1j * np.real(cols[roles["im"]])
+        elif ("db" in roles or "mag" in roles) and "ph" in roles:
+            mag = (10 ** (np.real(cols[roles["db"]]) / 20) if "db" in roles
+                   else np.real(cols[roles["mag"]]))
+            ph = np.real(cols[roles["ph"]])
+            if not re.search(r"(?i)rad", names[roles["ph"]]):
+                ph = np.radians(ph)
+            z = mag * np.exp(1j * ph)
+        else:
+            continue
+        vname = re.sub(r"_+", "_", key.replace("#", "")).strip("_") or "value"
+        while vname in data.deps:
+            vname += "_2"
+        data.deps[vname] = ([xname], z)
+        used.update(roles.values())
+
+    for j, n in enumerate(names):
+        if j in used:
+            continue
+        vname = n
+        while vname in data.deps:
+            vname += "_2"
+        data.deps[vname] = ([xname], cols[j])
+    return data
+
+
+
+# --------------------------------------------------------------------------- port loads (terminate ports)
+_LOAD_SI = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3, "meg": 1e6, "M": 1e6, "G": 1e9}
+
+
+def _si_num(txt):
+    t = txt.strip()
+    m = re.fullmatch(r"([-+0-9.eE]+?)(meg|[fpnumkMG])?", t)
+    if not m:
+        raise ValueError(f"cannot read the number '{txt}'")
+    return float(m.group(1)) * (_LOAD_SI[m.group(2)] if m.group(2) else 1.0)
+
+
+def load_impedance(spec, f):
+    """Z_L(f) of 'C=20f', 'R=2,L=1n' (series), 'par,R=1k,C=20f' (parallel), 'open', 'short'."""
+    w = 2 * np.pi * np.asarray(f, float)
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    parallel = bool(parts) and parts[0].lower() == "par"
+    if parallel:
+        parts = parts[1:]
+    if len(parts) == 1 and parts[0].lower() == "open":
+        return np.full(len(w), 1e12, complex)
+    if len(parts) == 1 and parts[0].lower() == "short":
+        return np.full(len(w), 1e-9, complex)
+    zs = []
+    for p in parts:
+        m = re.fullmatch(r"([RLC])\s*=\s*(\S+)", p, re.I)
+        if not m:
+            raise ValueError(f"cannot read '{p}' (use R=, L=, C=, e.g. C=20f or par,R=1k,C=20f)")
+        kind, val = m.group(1).upper(), _si_num(m.group(2))
+        zs.append(np.full(len(w), val, complex) if kind == "R" else
+                  1j * w * val if kind == "L" else 1.0 / (1j * w * val))
+    if not zs:
+        raise ValueError("empty load")
+    return 1.0 / sum(1.0 / z for z in zs) if parallel else sum(zs)
+
+
+def terminate_ports(f, S, z0, loads):
+    """S [nf,n,n] with real reference impedances z0 [n]; loads {port index: Z_L(f)}.
+    a_k = Gamma_k b_k, Gamma_k = (Z_L - z0_k)/(Z_L + z0_k);  S' = Saa + Sab G (I - Sbb G)^-1 Sba.
+    Returns (S', z0', kept port indices)."""
+    n = S.shape[1]
+    b = sorted(loads)
+    a = [k for k in range(n) if k not in loads]
+    if not a:
+        raise ValueError("at least one port must stay without a load")
+    G = np.zeros((len(f), len(b), len(b)), complex)
+    for r, k in enumerate(b):
+        zl = np.asarray(loads[k], complex)
+        G[:, r, r] = (zl - z0[k]) / (zl + z0[k])
+    X = np.linalg.solve(np.eye(len(b)) - S[:, b][:, :, b] @ G, S[:, b][:, :, a])
+    return S[:, a][:, :, a] + S[:, a][:, :, b] @ G @ X, np.asarray(z0, float)[a], a
+
+
+def renormalize_s(S, z_old, z_new):
+    """New real reference impedances (power waves): S' = (D + C S)(C + D S)^-1,
+    C = (p/q + q/p)/2, D = (p/q - q/p)/2, p = sqrt(z_old), q = sqrt(z_new)."""
+    z_old, z_new = np.asarray(z_old, float), np.asarray(z_new, float)
+    if np.allclose(z_old, z_new):
+        return S
+    p, q = np.sqrt(z_old), np.sqrt(z_new)
+    C, D = np.diag((p / q + q / p) / 2), np.diag((p / q - q / p) / 2)
+    return np.array([(D + C @ M) @ np.linalg.inv(C + D @ M) for M in S])
+
+
+def s_ports(data):
+    """{(i, j): variable name} of the S-parameters S11, S21 ... (1-based) with one curve each."""
+    out = {}
+    for nm, (dep, y) in data.deps.items():
+        m = re.fullmatch(r"S(\d)(\d)", nm)
+        if m and dep:
+            out[(int(m.group(1)), int(m.group(2)))] = nm
+    return out
+
+
+def reference_from_touchstone(path, n):
+    """[Reference] of the Touchstone file next to the results CSV (NAME_results.csv -> NAME.sNp)."""
+    base = re.sub(r"_results$", "", os.path.splitext(path)[0])
+    for cand in (f"{base}.s{n}p",):
+        try:
+            refs, single = None, None
+            with open(cand) as fh:
+                for ln in fh:
+                    t = ln.split("!")[0].strip()
+                    if t.lower().startswith("[reference]"):
+                        refs = [float(v) for v in t.split("]", 1)[1].split()]
+                    elif t.startswith("#"):
+                        w = t.split()
+                        if "R" in w and w.index("R") + 1 < len(w):
+                            single = float(w[w.index("R") + 1])
+            if refs and len(refs) == n:
+                return refs, os.path.basename(cand)
+            if single:
+                return [single] * n, os.path.basename(cand)
+        except (OSError, ValueError):
+            pass
+    return [50.0] * n, None
+
+
+def ac_response(f, S, z0, loads, src, zs):
+    """AC (1 V source) response on the FULL port set. loads {port: Z_L(f)}; src port index; zs source
+    impedance (0 = ideal source). Ports without a load are metered with their own reference impedance.
+    Waves: source a_i = Gs b_i + Vs sqrt(z_i)/(z_i + zs), load a_k = Gk b_k, b = S a  ->
+    b = (I - S Gamma)^-1 S e_i c;  V_k = sqrt(z_k)(a_k + b_k);  I_in = (a_i - b_i)/sqrt(z_i).
+    Returns V [nf,n] (V_k / Vs), Iin [nf] (A per 1 V)."""
+    n = S.shape[1]
+    z0 = np.asarray(z0, float)
+    Gam = np.zeros((len(f), n), complex)
+    for k, zl in loads.items():
+        zl = np.asarray(zl, complex)
+        Gam[:, k] = (zl - z0[k]) / (zl + z0[k])
+    Gam[:, src] = (zs - z0[src]) / (zs + z0[src])
+    c = np.sqrt(z0[src]) / (z0[src] + zs)
+    V = np.zeros((len(f), n), complex)
+    Iin = np.zeros(len(f), complex)
+    for m in range(len(f)):
+        A = np.eye(n) - S[m] * Gam[m][None, :]
+        e = np.zeros(n, complex)
+        e[src] = c
+        b = np.linalg.solve(A, S[m] @ e)
+        a = Gam[m] * b
+        a[src] += c
+        V[m] = np.sqrt(z0) * (a + b)
+        Iin[m] = (a[src] - b[src]) / np.sqrt(z0[src])
+    return V, Iin
+
+
+def add_terminated(data, tag, z_ref, loads, z_new=None, src=None):
+    """Add the S-parameters (and Zin) of the network with the given loads connected; with src =
+    (port index, source impedance) also the AC response to a 1 V source. Returns the names."""
+    xname = next(iter(data.indeps))
+    f = np.asarray(data.indeps[xname], float)
+    ports = s_ports(data)
+    n = max(max(i, j) for i, j in ports)
+    S = np.zeros((len(f), n, n), complex)
+    for (i, j), nm in ports.items():
+        y = np.asarray(data.deps[nm][1])
+        if y.size != len(f):
+            raise ValueError(f"{nm} has several curves (a .step run); terminating ports needs one sweep")
+        S[:, i - 1, j - 1] = y
+    if len(ports) < n * n:
+        raise ValueError(f"S-parameter matrix incomplete: {len(ports)} of {n * n} parameters in the file "
+                         "(excite every port in the simulation)")
+    z_ref = np.asarray(z_ref, float)
+    z0 = z_ref
+    if loads:
+        S2, z0, kept = terminate_ports(f, S, z_ref, {k: load_impedance(v, f) for k, v in loads.items()})
+    else:
+        S2, kept = S, list(range(n))
+    if z_new:
+        S2, z0 = renormalize_s(S2, z0, [z_new] * len(kept)), np.full(len(kept), float(z_new))
+    names = []
+
+    def put(name, y):
+        if name in data.deps and name not in data.custom:
+            raise ValueError(f"'{name}' already exists in the file; use another name prefix")
+        data.curves[name] = [(name, f, y)]
+        data.deps[name] = ([xname], y)
+        data.custom.add(name)
+        data.kinds[name] = "voltage"
+        names.append(name)
+
+    for a, ka in enumerate(kept):
+        for b, kb in enumerate(kept):
+            put(f"{tag}_S{ka + 1}{kb + 1}", S2[:, a, b])
+    for a, ka in enumerate(kept):
+        sa = S2[:, a, a]
+        put(f"{tag}_Zin{ka + 1}", z0[a] * (1 + sa) / (1 - sa + 1e-30))
+    if src is not None:
+        sp, zs = src
+        if not 0 <= sp < n:
+            raise ValueError(f"source port must be 1..{n}")
+        if sp in loads:
+            raise ValueError("the source port must not have a load")
+        V, Iin = ac_response(f, S, z_ref, {k: load_impedance(v, f) for k, v in loads.items()}, sp, float(zs))
+        for k in range(n):
+            put(f"{tag}_V{k + 1}", V[:, k])
+        put(f"{tag}_Iin", Iin)
+        put(f"{tag}_Zsrc", V[:, sp] / (Iin + 1e-30))
+    return names
+
+
+# --------------------------------------------------------------------------- reading files that are still in use
+import time
+
+
+class ZeroDataError(ValueError):
+    """The file holds only zeros: the simulator has created it but has not written the data yet."""
+
+
+def _open_shared(path):
+    """open(path, 'rb') that also works on a file another program (the simulator) has open.  On Windows the
+    file is opened like the file manager does it: sharing read + write + delete allowed."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            k32.CreateFileW.restype = wintypes.HANDLE
+            h = k32.CreateFileW(os.fspath(path), 0x80000000, 7, None, 3, 0x80, None)
+            if h is None or h == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY), "rb")
+        except OSError:
+            raise
+        except Exception:
+            pass
+    return open(path, "rb")
+
+
+def _read_raw(path, copy=False):
+    """Read a whole file.  The simulator may still hold it open: retry a few times; with copy=True the file is
+    copied first (what a file manager does) and the copy is read."""
+    last = None
+    for _ in range(4):
+        try:
+            if copy:
+                import shutil
+                import tempfile
+                d = tempfile.mkdtemp(prefix="rfv_")
+                dst = os.path.join(d, os.path.basename(path))
+                try:
+                    shutil.copyfile(path, dst)
+                    with open(dst, "rb") as f:
+                        return f.read()
+                finally:
+                    shutil.rmtree(d, ignore_errors=True)
+            with _open_shared(path) as f:
+                return f.read()
+        except OSError as e:
+            last = e
+            time.sleep(0.3)
+    raise last
+
+
+def _read_head(path, size=4096):
+    """First bytes of a file, even if the simulator has it open (retries, then a temporary copy)."""
+    for _ in range(4):
+        try:
+            with _open_shared(path) as f:
+                return f.read(size)
+        except OSError:
+            time.sleep(0.3)
+    return _read_raw(path, copy=True)[:size]
+
+
+def _drop_unwritten(cols, path, n_have, n_head, body_len):
+    """A file that is still being written is padded with zero records: cut them off.  Only zeros -> error."""
+    x = np.real(cols[0])
+    rz = x == 0
+    for c in cols[1:]:
+        rz = rz & (c == 0)
+    nz = np.flatnonzero(~rz)
+    if len(rz) > 2 and nz.size == 0:
+        raise ZeroDataError(
+            f"{os.path.basename(path)}: all {n_have} records are zero (header says {n_head} points, "
+            f"{body_len} data bytes read). The simulator has probably not written the data yet - "
+            f"let the simulation finish (or close its waveform window) and use Reload.")
+    if nz.size and nz[-1] < len(rz) - 2:                  # a single zero record can be a real first point
+        keep = int(nz[-1]) + 1
+        return [c[:keep] for c in cols]
+    return cols
+
+
+def _with_retry(parser, path):
+    last = None
+    for attempt in range(4):
+        try:
+            return parser(path, copy=(attempt >= 2))
+        except ZeroDataError as e:
+            last = e
+            time.sleep(0.5)
+    raise last
+
+
+# --------------------------------------------------------------------------- QSPICE .qraw
+_ALIAS_MHO = re.compile(r"^\(\s*([0-9.eE+-]+)\s*mho\s*\*\s*V\(\s*([^,()]+?)\s*(?:,\s*([^()]+?)\s*)?\)\s*\)$", re.IGNORECASE)
+
+
+def parse_qraw(path, copy=False):
+    """QSPICE result file: text header (variables, flags, aliases) followed by 'Binary:' and raw float64 data,
+    one record per point:  real files = all float64;  'complex' files = X as float64, the rest as complex128.
+    'stepped' files hold every .step run one after the other; the parameter column tells the runs apart."""
+    raw = _read_raw(path, copy)
+    k = raw.find(b"Binary:")
+    if k < 0:
+        raise ValueError("Not a binary QSPICE .qraw file (no 'Binary:' marker found)")
+    head = raw[:k].decode("latin-1")
+    body = raw[k + len("Binary:"):]
+    if body[:2] == b"\r\n":
+        body = body[2:]
+    elif body[:1] == b"\n":
+        body = body[1:]
+    flags = (re.search(r"^Flags:\s*(.*)$", head, re.M) or [None, ""])[1].lower().split()
+    nv = int(re.search(r"No\. Variables:\s*(\d+)", head).group(1))
+    npts = int(re.search(r"No\. Points:\s*(\d+)", head).group(1))
+    plotname = (re.search(r"^Plotname:\s*(.*)$", head, re.M) or [None, ""])[1].strip()
+    vars_, in_vars = [], False
+    for ln in head.splitlines():
+        if ln.startswith("Variables:"):
+            in_vars = True
+            continue
+        if in_vars:
+            p = ln.split()
+            if len(p) >= 3 and p[0].isdigit():
+                vars_.append((p[1], p[2].lower()))
+    if len(vars_) != nv:
+        raise ValueError(f"Header lists {len(vars_)} variables but says {nv}")
+    cplx = "complex" in flags
+    if cplx:
+        dt = np.dtype([("x", "<f8")] + [(f"v{i}", "<c16") for i in range(nv - 1)])
+    else:
+        dt = np.dtype([(f"v{i}", "<f8") for i in range(nv)])
+    n = min(npts, len(body) // dt.itemsize)           # tolerate a file that is still being written
+    if n == 0:
+        raise ValueError("The .qraw file holds no data points")
+    a = np.frombuffer(body, dtype=dt, count=n)
+    cols = ([a["x"]] + [a[f"v{i}"] for i in range(nv - 1)]) if cplx else [a[f"v{i}"] for i in range(nv)]
+    cols = _drop_unwritten([np.array(c) for c in cols], path, n, npts, len(body))
+    xname = vars_[0][0]
+    names = {nm.lower(): i for i, (nm, _) in enumerate(vars_)}
+
+    # derived variables from ".alias NAME (<k>mho*V(a,b))", i.e. currents through resistors
+    extra = {}
+    for m in re.finditer(r"^\.alias\s+(\S+)\s+(\(.*\))\s*$", head, re.M):
+        name, expr = m.group(1), m.group(2)
+        mm = _ALIAS_MHO.match(expr)
+        if not mm or name.lower() in names:
+            continue
+        ka, va, vb = float(mm.group(1)), mm.group(2).lower(), (mm.group(3) or "").lower()
+        ia, ib = names.get(f"v({va})"), (names.get(f"v({vb})") if vb else None)
+        if ia is None or (vb and ib is None):
+            continue
+        y = cols[ia] - (cols[ib] if ib is not None else 0)
+        extra[name] = ka * y
+
+    params = [i for i, (_, t) in enumerate(vars_) if t == "parameter"]
+    plot_vars = [(i, nm) for i, (nm, t) in enumerate(vars_) if i != 0 and t != "parameter"]
+    kinds = {nm: ("current" if vars_[i][1] == "current" else "voltage") for i, nm in plot_vars}
+    kinds.update({nm: "current" for nm in extra})
+    series = [(nm, cols[i]) for i, nm in plot_vars] + list(extra.items())
+    if "noise" in plotname.lower():                      # spectral density -> also in V/sqrt(Hz)
+        dens = [(nm, y) for nm, y in list(series) if is_density(nm)]
+        series += [(f"{nm} [rtHz]", np.sqrt(np.abs(y))) for nm, y in dens]
+        if "stepped" not in flags:                       # running integral: rms noise from the first frequency up to f
+            fx = np.real(cols[0]).astype(float)
+            for nm, y in dens:
+                cum = np.concatenate([[0.0], np.cumsum((y[1:] + y[:-1]) / 2 * np.diff(fx))])
+                series.append((f"{nm} [cum rms]", np.sqrt(np.abs(cum))))
+
+    data = QucsData()
+    for nm, _ in series:
+        data.kinds[nm] = kinds.get(nm) or kinds.get(re.sub(r" \[.*\]$", "", nm), "voltage")
+    sg = re.search(r"^Plot Suggestion\(s\):\s*(.*)$", head, re.M)
+    if sg:
+        want = {t.strip().lower() for t in re.findall(r"\xab([^\xbb]*)\xbb", sg.group(1))}
+        data.suggest = [nm for nm, _ in series if nm.lower() in want]
+    data.stepped = "stepped" in flags
+    x_all = np.real(cols[0]).astype(float)
+    if "stepped" in flags:
+        brk = np.zeros(len(x_all), dtype=bool)
+        for pi in params:
+            brk[1:] |= np.diff(np.real(cols[pi])) != 0
+        if not params:
+            brk[1:] = np.diff(x_all) < 0
+        starts = np.flatnonzero(brk)
+        starts = np.concatenate([[0], starts, [len(x_all)]])
+        pname = vars_[params[0]][0] if params else "step"
+        for nm, y in series:
+            curves = []
+            for si in range(len(starts) - 1):
+                a0, a1 = starts[si], starts[si + 1]
+                tag = f"{pname}={np.real(cols[params[0]][a0]):g}" if params else f"step {si + 1}"
+                curves.append((f"{nm} [{tag}]", x_all[a0:a1], y[a0:a1]))
+            data.curves[nm] = curves
+            data.deps[nm] = ([xname], y)
+        data.indeps[xname] = x_all
+    else:
+        data.indeps[xname] = x_all
+        for nm, y in series:
+            data.deps[nm] = ([xname], y)
+    return data
+
+
+
+# --------------------------------------------------------------------------- V / I kinds
+def var_kind(data, name):
+    """'current' (right Y axis when V and I are split) or 'voltage' (everything else)."""
+    k = data.kinds.get(name)
+    if k:
+        return k
+    base = re.sub(r"\s*\[.*\]$", "", name.lower())
+    if base.startswith("i("):
+        return "current"
+    return "current" if re.fullmatch(r"i(t)?", base.rsplit(".", 1)[-1]) else "voltage"
+
+
+# --------------------------------------------------------------------------- math on results
+import ast
+
+_SI = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "K": 1e3,
+       "meg": 1e6, "G": 1e9, "T": 1e12}
+_NUM_SI = re.compile(r"(?<![\w.])((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|[fpnuµmkKGT])(?![\w])")
+_ALLOWED_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Constant, ast.Load,
+                  ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv, ast.UAdd, ast.USub)
+
+
+def _math_funcs(x):
+    def tw_mean(y, power=1):                 # time (x) weighted mean of y**power over the whole sweep
+        y = np.real(np.asarray(y, dtype=complex)) ** power if power != 1 else np.real(y)
+        span = x[-1] - x[0]
+        if len(x) < 2 or span == 0:
+            return float(np.mean(y))
+        return float(np.sum((y[1:] + y[:-1]) / 2 * np.diff(x)) / span)
+
+    def integ(y):
+        y = np.asarray(y)
+        return np.concatenate([[0], np.cumsum((y[1:] + y[:-1]) / 2 * np.diff(x))])
+
+    def smooth(y, n=5):
+        n = max(1, int(n))
+        return np.convolve(np.asarray(y), np.ones(n) / n, mode="same")
+
+    def gd(y):
+        return group_delay(x, np.asarray(y, dtype=complex))
+
+    return {
+        "abs": np.abs, "mag": np.abs, "real": np.real, "imag": np.imag, "conj": np.conj,
+        "db": lambda y: np.where(np.abs(y) > 0, 20 * np.log10(np.where(np.abs(y) > 0, np.abs(y), 1.0)), np.nan),
+        "db10": lambda y: np.where(np.abs(y) > 0, 10 * np.log10(np.where(np.abs(y) > 0, np.abs(y), 1.0)), np.nan),
+        "phase": lambda y: np.degrees(np.angle(y)),
+        "unwrap": lambda y: np.degrees(np.unwrap(np.angle(y))),
+        "sqrt": np.sqrt, "log10": np.log10, "log": np.log10, "ln": np.log, "exp": np.exp,
+        "sin": np.sin, "cos": np.cos, "tan": np.tan, "atan": np.arctan, "atan2": np.arctan2,
+        "sign": np.sign, "hypot": np.hypot, "pow": np.power,
+        "integ": integ, "deriv": lambda y: np.gradient(np.asarray(y), x),
+        "mean": tw_mean, "avg": tw_mean,
+        "rms": lambda y: float(np.sqrt(tw_mean(np.abs(np.asarray(y)), 2))),
+        "max": lambda y: float(np.max(np.real(y))), "min": lambda y: float(np.min(np.real(y))),
+        "pkpk": lambda y: float(np.max(np.real(y)) - np.min(np.real(y))),
+        "smooth": smooth, "norm": lambda y: np.asarray(y) / np.max(np.abs(y)), "gd": gd,
+    }
+
+
+MATH_FUNC_NAMES = ("abs", "db", "db10", "phase", "unwrap", "real", "imag", "conj", "sqrt", "log10", "ln", "exp",
+                   "sin", "cos", "atan2", "integ", "deriv", "mean", "rms", "max", "min", "pkpk", "smooth", "norm", "gd")
+
+
+def _compile_expr(data, expr):
+    """Replace variable names by placeholders, SI suffixes (1k, 10u, 2.2meg) by numbers; check the syntax tree."""
+    xnames = {k for k in data.indeps}
+    names = sorted(set(data.deps) | xnames, key=len, reverse=True)
+    mapping, text = {}, expr.strip()
+    if not text:
+        raise ValueError("Empty expression")
+    if names:
+        rx = re.compile("(?<![\\w.])(" + "|".join(re.escape(n) for n in names) + ")(?![\\w])", re.IGNORECASE)
+        lower = {n.lower(): n for n in names}
+
+        def sub(m):
+            real = lower[m.group(1).lower()]
+            ph = f"__v{len(mapping)}"
+            mapping[ph] = real
+            return ph
+        text = rx.sub(sub, text)
+    text = _NUM_SI.sub(lambda m: repr(float(m.group(1)) * _SI[m.group(2)]), text)
+    text = text.replace("^", "**")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"Syntax error in the expression ({e.msg})")
+    funcs = set(_math_funcs(np.array([0.0, 1.0])))
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_NODES):
+            raise ValueError("Only numbers, variables, + - * / ^ and functions are allowed")
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in funcs or node.keywords:
+                nm = node.func.id if isinstance(node.func, ast.Name) else "?"
+                nm = mapping.get(nm, nm)
+                raise ValueError(f"Unknown variable or function '{nm}'. Functions: " + ", ".join(MATH_FUNC_NAMES))
+        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, complex)):
+            raise ValueError("Only numbers are allowed as constants")
+        if isinstance(node, ast.Name) and not (node.id in mapping or node.id in funcs
+                                               or node.id in ("pi", "j", "x", "omega", "e")):
+            raise ValueError(f"Unknown name '{node.id}'. Use variable names from the list; "
+                             f"constants: pi, e, j, x (the X axis), omega")
+    return compile(tree, "<math>", "eval"), mapping
+
+
+def evaluate_math(data, expr):
+    """Evaluate expr on every curve (step) of the variables it uses.  -> (xname, [(tag, x, y), ...], used names)"""
+    code, mapping = _compile_expr(data, expr)
+    refs = [(ph, nm) for ph, nm in mapping.items() if nm in data.deps]
+    if not refs:                      # only constants and x: take the sampling of the first variable
+        if not data.deps:
+            raise ValueError("No variables in the file")
+        refs = [("__base", next(iter(data.deps)))]
+    series = {}
+    for ph, nm in refs:
+        xn, cv = build_series(data, nm)
+        series[ph] = (xn, cv)
+    xnames = {xn for xn, _ in series.values()}
+    if len(xnames) > 1:
+        raise ValueError("The variables have different X axes: " + ", ".join(sorted(xnames)))
+    xname = xnames.pop()
+    counts = {len(cv) for _, cv in series.values()} - {1}
+    if len(counts) > 1:
+        raise ValueError("The variables have different numbers of steps")
+    n = counts.pop() if counts else 1
+    first_ph = refs[0][0]
+    out = []
+    for k in range(n):
+        base = series[first_ph][1]
+        label0, x, _ = base[k if len(base) > 1 else 0]
+        x = np.asarray(x, dtype=float)
+        env = {"pi": np.pi, "e": np.e, "j": 1j, "x": x, "omega": 2 * np.pi * x}
+        env.update(_math_funcs(x))
+        for ph, nm in mapping.items():
+            if nm in data.deps:
+                cv = series[ph][1]
+                _, xk, yk = cv[k if len(cv) > 1 else 0]
+                xk, yk = np.asarray(xk, dtype=float), np.asarray(yk)
+                if len(xk) != len(x) or not np.allclose(xk, x, rtol=1e-12, atol=0):
+                    o = np.argsort(xk)       # different sampling (e.g. other time steps): interpolate onto x
+                    yk = np.interp(x, xk[o], np.real(yk[o])) + (
+                        1j * np.interp(x, xk[o], np.imag(yk[o])) if np.iscomplexobj(yk) else 0)
+                env[ph] = yk
+            else:
+                env[ph] = x                  # the independent variable itself, e.g. "Time" or "Frequency"
+        with np.errstate(all="ignore"):
+            try:
+                y = eval(code, {"__builtins__": {}}, env)
+            except Exception as e:
+                raise ValueError(f"Cannot evaluate: {e}")
+        y = np.asarray(y)
+        if y.ndim == 0:
+            y = np.full(len(x), y.item())
+        if y.shape != x.shape:
+            raise ValueError("The result has a different length than the X axis")
+        tag = label0.split(" [", 1)[1].rstrip("]") if " [" in label0 else ""
+        out.append((tag, x, y))
+    return xname, out, [nm for _, nm in refs]
+
+
+def add_math(data, name, expr, side="Auto"):
+    """Create the variable 'name' = expr and store it in data (always as per-step curves)."""
+    name = name.strip()
+    if not name:
+        raise ValueError("Give the new variable a name")
+    if name in data.deps and name not in data.custom:
+        raise ValueError(f"'{name}' already exists in the file")
+    xname, out, used = evaluate_math(data, expr)
+    data.curves[name] = [((f"{name} [{t}]" if t else name), x, y) for t, x, y in out]
+    data.deps[name] = ([xname], np.concatenate([y for _, _, y in out]))
+    data.custom.add(name)
+    if side.startswith("Right"):
+        data.kinds[name] = "current"
+    elif side.startswith("Left"):
+        data.kinds[name] = "voltage"
+    else:
+        data.kinds[name] = "current" if all(var_kind(data, u) == "current" for u in used) else "voltage"
+    return name
+
+
+def remove_math(data, name):
+    if name in data.custom:
+        for d in (data.deps, data.curves, data.kinds):
+            d.pop(name, None)
+        data.custom.discard(name)
+
+
+# --------------------------------------------------------------------------- LTspice .raw
+def _eng_text(v):
+    """1e-07 -> '100n', 2200 -> '2.2k'  (SPICE style suffixes)"""
+    if v == 0:
+        return "0"
+    for scale, suf in ((1e9, "G"), (1e6, "meg"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "u"),
+                       (1e-9, "n"), (1e-12, "p"), (1e-15, "f")):
+        if abs(v) >= scale * 0.9999999:
+            return f"{v / scale:.6g}{suf}"
+    return f"{v:.6g}"
+
+
+def _pretty_step(text):
+    """'cd=1e-07 RA=1k' -> 'cd=100n RA=1k'"""
+    def sub(m):
+        try:
+            return f"{m.group(1)}={_eng_text(float(m.group(2)))}"
+        except ValueError:
+            return m.group(0)
+    return re.sub(r"(\w+)=([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(?![\w.])", sub, re.sub(r"\s+", " ", text.strip()))
+
+
+def _read_log_steps(lp):
+    """Step values written in an LTspice .log: '.step cd=1e-07' lines (LTspice 24+), or the older
+    'Step Information: RA=2k (Run: 1/5)'.  -> list of strings, in run order"""
+    raw = open(lp, "rb").read()
+    txt = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:200] else raw.decode("latin-1")
+    steps = [m.group(1) for m in re.finditer(r"^\.step\s+(.+?)\s*$", txt, re.M | re.I)]
+    if not steps:
+        found = {}
+        for m in re.finditer(r"Step Information:\s*(.+?)\s*\(Run:\s*(\d+)\s*/\s*(\d+)\)", txt):
+            found.setdefault(int(m.group(2)), m.group(1))
+        steps = [found[i] for i in sorted(found)] if found and sorted(found) == list(range(1, len(found) + 1)) else []
+    return [_pretty_step(t) for t in steps]
+
+
+def _ltspice_step_labels(path, nsteps):
+    """Step values for a stepped .raw (the .raw itself does not store them): look at the .log files in the
+    same folder: NAME.log next to NAME.raw; if the files were renamed, the .log with the right number of
+    steps whose name is most similar."""
+    folder, fn = os.path.split(os.path.abspath(path))
+
+    def tokens(name):
+        name = re.sub(r"^[0-9a-f]{8}-", "", os.path.splitext(name)[0].lower())     # (upload prefix)
+        return {t for t in re.split(r"[_.\-\s]+", name) if t}
+
+    stem = os.path.splitext(fn)[0].lower()
+    try:                                   # normal case: NAME.raw and NAME.log are written together
+        for f in os.listdir(folder):
+            if f.lower() == stem + ".log":
+                steps = _read_log_steps(os.path.join(folder, f))
+                return steps if len(steps) == nsteps else None
+    except OSError:
+        return None
+    want = tokens(fn)                      # renamed files: look for the most similar log with the right step count
+    best = None
+    try:
+        logs = [f for f in os.listdir(folder) if f.lower().endswith(".log")][:300]
+    except OSError:
+        return None
+    for f in logs:
+        lp = os.path.join(folder, f)
+        try:
+            steps = _read_log_steps(lp)
+            if len(steps) != nsteps:
+                continue
+            tk_ = tokens(f)
+            an = {"ac", "tran", "noise", "dc", "op", "tf"}
+            if (want & an) and (tk_ & an) and not (want & tk_ & an):
+                continue                     # a log of another analysis (e.g. ..._AC_STEP.log for a tran .raw)
+            score = (len(want & tk_) / max(1, len(want | tk_)), os.path.getmtime(lp))
+        except Exception:
+            continue
+        if best is None or score > best[0]:
+            best = (score, steps)
+    return best[1] if best else None
+
+
+def parse_ltspice(path, copy=False):
+    """LTspice .raw file: UTF-16 text header, then 'Binary:' and the data, one record per point.
+    Real analyses (.tran, .noise, .op): first variable (time / frequency) float64, the others float32
+    (all float64 if the file says 'double'); .ac ('complex'): everything complex128.
+    'stepped' files hold the .step runs one after the other, the X axis starts over for every run."""
+    raw = _read_raw(path, copy)
+    wide = raw[:2] in (b"T\x00", b"\xff\xfe")
+    mark = "Binary:\n".encode("utf-16-le" if wide else "latin-1")
+    k = raw.find(mark)
+    if k < 0:
+        raise ValueError("Only binary LTspice .raw files are supported (no 'Binary:' marker; "
+                         "ASCII 'Values:' files are not)")
+    head = raw[:k].decode("utf-16-le" if wide else "latin-1").lstrip("\ufeff")
+    body = raw[k + len(mark):]
+    flags = (re.search(r"^Flags:\s*(.*)$", head, re.M) or [None, ""])[1].lower().split()
+    nv = int(re.search(r"No\. Variables:\s*(\d+)", head).group(1))
+    npts = int(re.search(r"No\. Points:\s*(\d+)", head).group(1))
+    plotname = (re.search(r"^Plotname:\s*(.*)$", head, re.M) or [None, ""])[1].strip()
+    vars_, in_vars = [], False
+    for ln in head.splitlines():
+        if ln.startswith("Variables:"):
+            in_vars = True
+            continue
+        if in_vars:
+            p = ln.split()
+            if len(p) >= 3 and p[0].isdigit():
+                vars_.append((p[1], p[2].lower()))
+    if len(vars_) != nv:
+        raise ValueError(f"Header lists {len(vars_)} variables but says {nv}")
+    if "fastaccess" in flags:
+        raise ValueError("'fastaccess' LTspice files are not supported (save the .raw without 'Fast Access')")
+    cplx = "complex" in flags
+    if cplx:
+        dt = np.dtype([(f"v{i}", "<c16") for i in range(nv)])
+    else:
+        dt = np.dtype([("v0", "<f8")] + [(f"v{i}", "<f4") for i in range(1, nv)])
+        if len(body) // dt.itemsize < npts and len(body) >= npts * nv * 8:
+            dt = np.dtype([(f"v{i}", "<f8") for i in range(nv)])
+    n = min(npts, len(body) // dt.itemsize)
+    if n == 0:
+        raise ValueError("The .raw file holds no data points")
+    a = np.frombuffer(body, dtype=dt, count=n)
+    cols = [np.array(a[f"v{i}"], dtype=complex if cplx else float) for i in range(nv)]
+    norm = lambda nm: re.sub(r"^i\(", "I(", re.sub(r"^v\(", "V(", nm))
+    data = QucsData()
+
+    if n == 1 and "operating" in plotname.lower():            # .op: one value per variable, nothing to plot
+        data.op = [(norm(nm), float(np.real(cols[i][0])), t) for i, (nm, t) in enumerate(vars_)]
+        return data
+    cols = _drop_unwritten(cols, path, n, npts, len(body))
+
+    xname = vars_[0][0]
+    x_all = np.abs(np.real(cols[0])).astype(float)
+    kinds = {}
+    series = []
+    noise = plotname.lower().startswith("noise")
+    for i in range(1, nv):
+        nm, typ = norm(vars_[i][0]), vars_[i][1]
+        y = cols[i]
+        kind = "current" if "current" in typ else "voltage"
+        if noise and typ == "voltage":                         # V/sqrt(Hz): keep, and square it to V^2/Hz
+            series.append((f"{nm} [rtHz]", y))
+            series.append((nm, y * y))
+            data.density.add(nm)
+            kinds[f"{nm} [rtHz]"] = kinds[nm] = kind
+        else:
+            series.append((nm, y))
+            kinds[nm] = kind
+    if noise:
+        data.noise = True
+        data.suggest = [nm for nm in ("V(onoise) [rtHz]", "V(inoise) [rtHz]") if nm in dict(series)]
+        if "stepped" not in flags:
+            for nm, y in [(nm, y) for nm, y in series if nm in data.density]:
+                if nm.lower().startswith(("v(onoise", "v(inoise")):
+                    cum = np.concatenate([[0.0], np.cumsum((y[1:] + y[:-1]) / 2 * np.diff(x_all))])
+                    series.append((f"{nm} [cum rms]", np.sqrt(np.abs(cum))))
+                    kinds[f"{nm} [cum rms]"] = "voltage"
+    data.kinds.update(kinds)
+    data.stepped = "stepped" in flags
+    if data.stepped:
+        starts = np.concatenate([[0], np.flatnonzero(np.diff(x_all) < 0) + 1, [len(x_all)]])
+        labels = _ltspice_step_labels(path, len(starts) - 1) or [f"step {i + 1}" for i in range(len(starts) - 1)]
+        for nm, y in series:
+            data.curves[nm] = [(f"{nm} [{labels[si]}]", x_all[starts[si]:starts[si + 1]], y[starts[si]:starts[si + 1]])
+                               for si in range(len(starts) - 1)]
+            data.deps[nm] = ([xname], y)
+        data.indeps[xname] = x_all
+    else:
+        data.indeps[xname] = x_all
+        for nm, y in series:
+            data.deps[nm] = ([xname], y)
+    return data
+
+
+def load_any(path, x_unit="Auto"):
+    first = _read_head(path)
+    if first[:10] == "Title:".encode("utf-16-le")[:10] or first[:2] == b"\xff\xfe":
+        return _with_retry(parse_ltspice, path)    # UTF-16 header: LTspice
+    if b"Linear Technology" in first or b"LTspice" in first:
+        return _with_retry(parse_ltspice, path)
+    if first.startswith(b"Title:") and b"Variables:" in first or path.lower().endswith(".qraw"):
+        return _with_retry(parse_qraw, path)
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        head = next((ln.strip() for ln in f if ln.strip()), "")
+    if head.lower().startswith("<qucs dataset"):
+        return parse_qucs_dat(path)
+    return parse_csv(path, x_unit)
+
+
+# --------------------------------------------------------------------------- series / math
+def build_series(data, name):
+    """Return (xname, [(label, x, y), ...]). First listed independent variable is X;
+    the other ones (parameter sweeps) become separate curves (best effort)."""
+    dep_on, y = data.deps[name]
+    xname = dep_on[0]
+    if name in data.curves:
+        return xname, list(data.curves[name])
+    x = data.indeps[xname]
+    n = len(x)
+    if n == 0 or y.size % n:
+        return xname, []
+    rows = y.reshape(-1, n)
+    outer_names = dep_on[1:]
+    outer_sizes = [len(data.indeps[k]) for k in outer_names]
+    curves = []
+    for r in range(rows.shape[0]):
+        if outer_names and int(np.prod(outer_sizes)) == rows.shape[0]:
+            idx = np.unravel_index(r, outer_sizes[::-1])[::-1]
+            tag = ", ".join(f"{k}={np.real(data.indeps[k][i]):g}"
+                            for k, i in zip(outer_names, idx))
+            label = f"{name} [{tag}]"
+        else:
+            label = name if rows.shape[0] == 1 else f"{name} #{r + 1}"
+        curves.append((label, x, rows[r]))
+    return xname, curves
+
+
+def transform(y, mode, unwrap=False):
+    cplx = np.iscomplexobj(y)
+    if mode == "Auto":
+        mode = "dB" if cplx else "Real"
+    if mode == "dB":
+        m = np.abs(y)                       # exact zeros (e.g. a grounded node) are skipped instead of plotting -6000 dB
+        with np.errstate(divide="ignore"):
+            return np.where(m > 0, 20 * np.log10(np.where(m > 0, m, 1.0)), np.nan), "dB"
+    if mode == "Magnitude":
+        return np.abs(y), "Magnitude"
+    if mode == "Phase [deg]":
+        ph = np.angle(y)
+        if unwrap:
+            ph = np.unwrap(ph)
+        return np.degrees(ph), "Phase [deg]"
+    if mode == "Imag":
+        return np.imag(y), "Imag"
+    return np.real(y), ""
+
+
+def group_delay(x, y):
+    """Group delay in seconds: -d(phase)/d(omega). x = frequency in Hz, y = complex response."""
+    ph = np.unwrap(np.angle(y))
+    with np.errstate(all="ignore"):
+        gd = -np.gradient(ph, x) / (2 * np.pi)
+    gd[~np.isfinite(gd)] = np.nan
+    return gd
+
+
+def to_gamma(v, kind, z0):
+    """kind: 'G' (already reflection coefficient), 'Z' (ohm) or 'Y' (siemens)."""
+    v = np.asarray(v, dtype=complex)
+    with np.errstate(all="ignore"):
+        if kind == "Z":
+            return (v - z0) / (v + z0)
+        if kind == "Y":
+            return (1 - v * z0) / (1 + v * z0)
+    return v
+
+
+def zoomed_limits(lim, center, factor, log):
+    lo, hi = lim
+    if log and lo > 0 and hi > 0 and center is not None and center > 0:
+        lo, hi, center = np.log10(lo), np.log10(hi), np.log10(center)
+        return 10 ** (center - (center - lo) * factor), 10 ** (center + (hi - center) * factor)
+    return center - (center - lo) * factor, center + (hi - center) * factor
+
+
+def nearest_point(ax, px, py):
+    """Nearest data point (screen pixels) over all real curves. -> (label, x, y) or None"""
+    r = nearest_point_d(ax, px, py)
+    return None if r is None else r[1:]
+
+
+def nearest_point_d(ax, px, py):
+    """Like nearest_point but returns (distance in pixels, label, x, y)."""
+    best = None
+    for ln in ax.get_lines():
+        label = ln.get_label()
+        if label.startswith("_"):
+            continue
+        x = np.asarray(ln.get_xdata(), dtype=float)
+        y = np.asarray(ln.get_ydata(), dtype=float)
+        ok = np.isfinite(x) & np.isfinite(y)
+        if not ok.any():
+            continue
+        x, y = x[ok], y[ok]
+        pts = ax.transData.transform(np.column_stack([x, y]))
+        fin = np.isfinite(pts).all(axis=1)
+        if not fin.any():
+            continue
+        d = np.hypot(pts[fin, 0] - px, pts[fin, 1] - py)
+        i = int(d.argmin())
+        if best is None or d[i] < best[0]:
+            best = (d[i], label, x[fin][i], y[fin][i])
+    return best
+
+
+def measure(x, y, x0, x1):
+    """Min / max / pk-pk and time-weighted mean / RMS of y(x) inside [x0, x1] (trapezoid rule, so
+    non-uniform simulator time steps are handled correctly)."""
+    x, y = np.asarray(x, dtype=float), np.real(np.asarray(y))
+    m = (x >= min(x0, x1)) & (x <= max(x0, x1)) & np.isfinite(y)
+    if not m.any():
+        return None
+    xs, ys = x[m], y[m]
+    out = {"min": float(ys.min()), "max": float(ys.max()), "pkpk": float(ys.max() - ys.min())}
+    span = xs[-1] - xs[0]
+    if len(xs) > 1 and span > 0:
+        dx = np.diff(xs)
+        out["mean"] = float(np.sum((ys[1:] + ys[:-1]) / 2 * dx) / span)
+        out["rms"] = float(np.sqrt(np.sum((ys[1:] ** 2 + ys[1:] * ys[:-1] + ys[:-1] ** 2) / 3 * dx) / span))
+    else:
+        out["mean"] = float(ys.mean())
+        out["rms"] = float(np.sqrt(np.mean(ys ** 2)))
+    return out
+
+
+def is_density(label, extra=()):
+    """Noise spectral density curves in V^2/Hz, e.g. QSPICE 'V(onoise_spectrum)' (a step tag is allowed)."""
+    base, _, tag = label.partition(" [")
+    if tag.startswith(("rtHz", "cum rms")):
+        return False
+    return base in extra or base.lower().startswith(("v(onoise", "v(inoise"))
+
+
+def band_integral(x, y, x0, x1):
+    """Integral of y(x) dx between x0 and x1 (trapezoid rule, ends interpolated), or None."""
+    x, y = np.asarray(x, dtype=float), np.real(np.asarray(y, dtype=float))
+    ok = np.isfinite(x) & np.isfinite(y)
+    if ok.sum() < 2:
+        return None
+    o = np.argsort(x[ok])
+    x, y = x[ok][o], y[ok][o]
+    a, b = sorted((x0, x1))
+    if a < x[0] or b > x[-1] or a == b:
+        return None
+    m = (x > a) & (x < b)
+    xs = np.concatenate([[a], x[m], [b]])
+    ys = np.concatenate([[np.interp(a, x, y)], y[m], [np.interp(b, x, y)]])
+    return float(np.sum((ys[1:] + ys[:-1]) / 2 * np.diff(xs)))
+
+
+def x_unit_for(xname):
+    low = (xname or "").lower()
+    return "Hz" if "freq" in low else ("s" if low == "time" else "")
+
+
+# --------------------------------------------------------------------------- XY plotting
+class EngLogLocator(Locator):
+    """Log-axis ticks on engineering steps: every 10^3 (... n, u, m, 1, k, M, G ...) when the view spans
+    many decades, otherwise every decade (the view limits are re-read on every zoom)."""
+
+    def __init__(self):
+        self._dec, self._eng = LogLocator(base=10.0, numticks=12), LogLocator(base=1000.0, numticks=12)
+
+    def _pick(self):
+        vmin, vmax = self.axis.get_view_interval()
+        if vmin > 0 and vmax / vmin >= 1e6:
+            return self._eng
+        return self._dec
+
+    def __call__(self):
+        loc = self._pick()
+        loc.axis = self.axis
+        return loc()
+
+    def tick_values(self, vmin, vmax):
+        loc = self._pick()
+        loc.axis = self.axis
+        return loc.tick_values(vmin, vmax)
+
+
+# --------------------------------------------------------------------------- XY plotting
+class EngLogFormatter(LogFormatter):
+    """Log-axis labels like '1 kHz' / '200 Hz' (minor labels appear only when zoomed in)."""
+
+    def __init__(self, unit=""):
+        super().__init__(base=10.0, labelOnlyBase=False)
+        self._eng = EngFormatter(unit=unit)
+
+    def _num_to_string(self, x, vmin, vmax):
+        return self._eng(x)
+
+
+class Plotter:
+    PANELS_STACKED = ("dB", "Phase [deg]", "Group delay")
+    UNITS = {"dB": " dB", "Phase [deg]": "°", "dB - voltage": " dB", "dB - current": " dB"}
+    SPLIT_PANELS = ("Auto", "dB", "Magnitude", "Real", "Imag")
+
+    def __init__(self, fig):
+        self.fig = fig
+        self.ax = fig.add_subplot(111)
+        self.axes = [self.ax]
+        self.markers = []
+        self.xfmt = None
+        self.yfmts = {}
+        self.pts = []        # recent markers: (axes, label, x, y)
+        self.curves = []     # (label, x, y, axes) of the last plot (used by measurements and cursors)
+        self.cursors = [None, None]   # X positions of cursors A and B
+        self.cur_art = []
+        self.time = False
+        self.twins = {}      # primary axes -> twin axes (right Y axis for currents)
+        self.density = set()
+        self.legend_mode = "Outside right"     # "Outside right" | "Inside" | "Hidden"
+        self.leg_fig = None
+        self.ysuffix = {}    # axes -> unit text added to marker / cursor values (e.g. " dB", "°")
+
+    def _suffix(self, ax):
+        return self.ysuffix.get(ax, self.UNITS.get(ax.get_ylabel(), ""))
+
+    def group_of(self, ax):
+        """The axes sharing one drawing area: [primary] or [primary, twin]."""
+        for p, t in self.twins.items():
+            if ax is p or ax is t:
+                return [p, t]
+        return [ax]
+
+    def _legend(self, ax, loc, fontsize, more=()):
+        """Legend of the curves of ax (and its twin).  'Outside right': a figure legend at the right edge
+        (the graph is made narrower, nothing is covered); 'Inside': in the graph; always draggable."""
+        hs, ls = ax.get_legend_handles_labels()
+        tw = self.twins.get(ax)
+        if tw is not None:
+            h2, l2 = tw.get_legend_handles_labels()
+            hs, ls = hs + h2, ls + l2
+        for a in more:                                 # curves that sit in other graphs (S / Y / Z rows)
+            for g in self.group_of(a):
+                for h, l in zip(*g.get_legend_handles_labels()):
+                    if l not in ls:
+                        hs.append(h)
+                        ls.append(l)
+        if not hs or self.legend_mode == "Hidden":
+            return
+        if self.legend_mode == "Inside":
+            leg = (tw or ax).legend(hs, ls, loc=loc, fontsize=fontsize)
+        else:
+            leg = self.fig.legend(hs, ls, loc="center right", fontsize=fontsize)
+            self.leg_fig = leg
+        leg.set_draggable(True)
+
+    def _eng_y(self, a, unit, log):
+        """Engineering Y ticks (m, u, n, k, M, G ...) - on log axes major ticks every 10^3 for wide ranges."""
+        f = EngFormatter(unit=unit)
+        self.yfmts[a] = f
+        if log:
+            a.yaxis.set_major_locator(EngLogLocator())
+            a.yaxis.set_major_formatter(EngLogFormatter(unit=unit))
+            a.yaxis.set_minor_formatter(EngLogFormatter(unit=unit))
+        else:
+            a.yaxis.set_major_formatter(f)
+
+    def relayout(self):
+        """tight_layout that leaves room for an outside legend (also called when the window is resized)."""
+        fig = self.fig
+        try:
+            if self.leg_fig is not None:
+                w = self.leg_fig.get_window_extent(fig.canvas.get_renderer()).width / max(fig.bbox.width, 1)
+                fig.tight_layout(rect=(0, 0, max(0.35, 1 - w - 0.01), 1))
+            else:
+                fig.tight_layout()
+        except Exception:
+            pass
+
+    def plot(self, data, names, panels, logx, logy, grid, unwrap, split=False, by_family=False):
+        """panels: list of panel names (dB, Magnitude, Phase [deg], Group delay, Real, Imag) drawn as
+        stacked graphs sharing one X axis. A single string is accepted too ('Auto' or STACKED).
+        split=True: currents get their own (right) Y axis when voltages and currents are shown together.
+        by_family=True: S, Y and Z parameters (and other variables) get graphs of their own, each with its
+        own scale and unit (Ω, S), when more than one family is selected."""
+        if isinstance(panels, str):
+            panels = list(self.PANELS_STACKED) if panels == STACKED else [panels]
+        panels = list(panels) or ["Auto"]
+        fig = self.fig
+        fig.clear()
+        self.markers, self.yfmts, self.pts, self.curves = [], {}, [], []
+        self.cur_art, self.time, self.twins, self.leg_fig = [], False, {}, None
+        self.ysuffix = {}
+        fams = []
+        for nm in names:
+            f = rf_family(nm)
+            if f not in fams:
+                fams.append(f)
+        if by_family and len(fams) > 1:
+            fams.sort(key=lambda f: "SZY".find(f) if f else 9)
+            rows = [(p, [n for n in names if rf_family(n) == f], f or "other") for f in fams for p in panels]
+        else:
+            rows = [(p, list(names), None) for p in panels]
+        multi = len(rows) > 1
+        axes = list(fig.subplots(len(rows), 1, sharex=True)) if multi else [fig.add_subplot(111)]
+        self.axes, self.ax = axes, axes[0]
+
+        xname = None
+        for nm in names:
+            xname = build_series(data, nm)[0]
+            break
+        unit = x_unit_for(xname)
+        self.xfmt = EngFormatter(unit=unit)
+        n_curves = 0
+        kinds = {nm: var_kind(data, nm) for nm in names}
+        do_split = split and "current" in kinds.values() and any(k != "current" for k in kinds.values())
+        colors = {}
+
+        for ax, (panel, rnames, fam) in zip(axes, rows):
+            ylabels = set()
+            can_split = do_split and panel in self.SPLIT_PANELS
+            tw = None
+            for nm in rnames:
+                xn, curves = build_series(data, nm)
+                for label, x, y in curves:
+                    if panel == "Group delay":
+                        if not np.iscomplexobj(y) or x_unit_for(xn) != "Hz":
+                            continue
+                        yt, yl = group_delay(x, y), "Group delay"
+                    else:
+                        yt, yl = transform(y, panel, unwrap)
+                    ylabels.add(yl)
+                    tgt = ax
+                    if can_split and kinds[nm] == "current":
+                        if tw is None:
+                            tw = ax.twinx()
+                            self.twins[ax] = tw
+                        tgt = tw
+                    col = f"C{colors.setdefault(label, len(colors)) % 10}"
+                    tgt.plot(x, yt, label=label, linewidth=1.4, color=col)
+                    self.curves.append((label if len(rows) == 1 else f"{label} - {panel}", x, yt, tgt))
+                    n_curves += 1
+            base = ylabels.pop() if len(ylabels) == 1 else panel if panel != "Auto" else ""
+            if tw is not None:
+                base = base or ("Real" if panel in ("Auto", "Real") else panel)
+                ax.set_ylabel(f"{base} - voltage")
+                tw.set_ylabel(f"{base} - current")
+                if base != "dB":                      # engineering units on the ticks, e.g. "20 mV" / "5 mA"
+                    self.yfmts[ax], self.yfmts[tw] = EngFormatter(unit="V"), EngFormatter(unit="A")
+                    ax.yaxis.set_major_formatter(self.yfmts[ax])
+                    tw.yaxis.set_major_formatter(self.yfmts[tw])
+            else:
+                ax.set_ylabel(base)
+            # set the scale first: changing the scale resets the tick formatters
+            use_log = logy and panel in ("Magnitude", "Real", "Group delay")
+            for a in (ax, tw):
+                if a is not None:
+                    a.set_yscale("log" if use_log else "linear")
+            if panel == "Group delay":
+                self._eng_y(ax, "s", use_log)
+            elif base != "dB" and not panel.startswith(("dB", "Phase")) and not (fam and tw is None):
+                if tw is not None:
+                    self._eng_y(ax, "V", use_log)
+                    self._eng_y(tw, "A", use_log)
+                else:
+                    self._eng_y(ax, "", use_log)
+            if fam and tw is None:
+                self._family_axis(ax, fam, panel, base, use_log)
+            ax.grid(grid, which="both", alpha=0.4)
+
+        axes[-1].set_xlabel(xname or "")
+        for ax in axes:
+            ax.set_xscale("log" if logx else "linear")
+        if logx:
+            axes[0].xaxis.set_major_formatter(EngLogFormatter(unit=unit))
+            axes[0].xaxis.set_minor_formatter(EngLogFormatter(unit=unit))
+        else:
+            axes[0].xaxis.set_major_formatter(self.xfmt)
+        if n_curves:
+            self._legend(axes[0], "best", 9, more=axes[1:] if any(f for _, _, f in rows) else ())
+        else:
+            axes[0].text(0.5, 0.5, "Nothing to show for the chosen panels\n"
+                         "(Group delay needs complex data versus frequency)",
+                         transform=axes[0].transAxes, ha="center", va="center", color="gray")
+        self.relayout()
+
+    def _family_axis(self, ax, fam, panel, base, use_log):
+        """Y label, unit and tick labels of one S / Y / Z / other graph."""
+        unit = FAMILY_UNITS.get(fam, "")
+        kind = base or panel
+        if kind in ("", "Auto", "Real"):
+            kind = "Real"
+        if kind == "dB":
+            ref = {"Y": "dB re 1 S", "Z": "dB re 1 Ω"}.get(fam, "dB")
+            ax.set_ylabel(f"{fam}: {ref}")
+            self.ysuffix[ax] = " dB"
+        elif kind == "Phase [deg]":
+            ax.set_ylabel(f"{fam}: Phase [deg]")
+            self.ysuffix[ax] = "°"
+        elif kind == "Group delay":
+            ax.set_ylabel(f"{fam}: Group delay")
+        else:                                          # Magnitude / Real / Imag: engineering units on the ticks
+            name = {"Magnitude": "|·|", "Real": "Re", "Imag": "Im"}.get(kind, kind)
+            ax.set_ylabel(f"{fam}: {name}" + (f" [{unit}]" if unit else ""))
+            self._eng_y(ax, unit if fam in FAMILY_UNITS else "", use_log)
+
+    def add_marker(self, px, py, ax=None):
+        ax = ax or self.ax
+        best = None
+        for a in self.group_of(ax):
+            r = nearest_point_d(a, px, py)
+            if r is not None and (best is None or r[0] < best[0][0]):
+                best = (r, a)
+        if best is None:
+            return
+        (_, label, x, y), ax = best
+        (pt,) = ax.plot([x], [y], "o", color="black", markersize=5, label="_marker")
+        xs = self.xfmt(x) if self.xfmt else f"{x:.6g}"
+        yfmt = self.yfmts.get(ax)
+        ys = yfmt(y) if yfmt else f"{y:.5g}{self._suffix(ax)}"
+        ann = ax.annotate(
+            f"{label}\nx = {xs}\ny = {ys}", xy=(x, y), xytext=(12, 12),
+            textcoords="offset points", fontsize=9,
+            bbox=dict(boxstyle="round", fc="lightyellow", ec="gray"),
+            arrowprops=dict(arrowstyle="->"))
+        self.markers += [pt, ann]
+        self.pts.append((ax, label, x, y))
+        del self.pts[:-2]
+
+    def delta_text(self):
+        """Difference between the last two markers, e.g.  dt / 1/dt / dV  or  df / dB."""
+        if len(self.pts) < 2:
+            return ""
+        (a1, _, x1, y1), (a2, _, x2, y2) = self.pts[-2:]
+        dx = x2 - x1
+        txt = f"Δx = {self.xfmt(dx)}"
+        if dx != 0 and self.xfmt.unit == "s":
+            txt += f" (1/Δx = {EngFormatter(unit='Hz')(1 / abs(dx))})"
+        if a1 is a2:
+            dy = y2 - y1
+            yfmt = self.yfmts.get(a1)
+            txt += "   Δy = " + (yfmt(dy) if yfmt else f"{dy:.5g}{self._suffix(a1)}")
+        return txt
+
+    def plot_time(self, data, names, layout, grid, split=False):
+        """Time-domain (TRAN) view: every selected variable on ONE graph ('Overlay'),
+        or one graph per variable sharing the time axis ('Stacked').  split=True (Overlay only):
+        currents on their own right-hand Y axis, voltages on the left."""
+        fig = self.fig
+        fig.clear()
+        self.markers, self.yfmts, self.pts, self.curves = [], {}, [], []
+        self.cur_art, self.time, self.twins, self.leg_fig = [], True, {}, None
+        stacked = layout == "Stacked" and len(names) > 1
+        axes = list(fig.subplots(len(names), 1, sharex=True)) if stacked else [fig.add_subplot(111)]
+        self.axes, self.ax = axes, axes[0]
+        kinds = {nm: var_kind(data, nm) for nm in names}
+        do_split = (split and not stacked and "current" in kinds.values()
+                    and any(k != "current" for k in kinds.values()))
+        tw = None
+        if do_split:
+            tw = axes[0].twinx()
+            self.twins[axes[0]] = tw
+        colors = {}
+        xname = None
+        for i, nm in enumerate(names):
+            xn, curves = build_series(data, nm)
+            xname = xname or xn
+            ax = axes[i] if stacked else axes[0]
+            tgt = tw if (tw is not None and kinds[nm] == "current") else ax
+            for label, x, y in curves:
+                yt = np.real(y)
+                col = f"C{colors.setdefault(label, len(colors)) % 10}"
+                tgt.plot(x, yt, label=label, linewidth=1.4, color=col)
+                self.curves.append((label, x, yt, tgt))
+            if stacked:
+                ax.set_ylabel(nm)
+                if ax.get_lines() and self.legend_mode != "Hidden":
+                    if self.legend_mode == "Inside":
+                        ax.legend(loc="upper right", fontsize=8).set_draggable(True)
+                    else:                          # beside the graph, never over the curves
+                        ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0,
+                                  fontsize=8).set_draggable(True)
+        if tw is not None:
+            ax = axes[0]
+            ax.set_ylabel("Voltage")
+            tw.set_ylabel("Current")
+            self.yfmts[ax], self.yfmts[tw] = EngFormatter(unit="V"), EngFormatter(unit="A")
+            ax.yaxis.set_major_formatter(self.yfmts[ax])
+            tw.yaxis.set_major_formatter(self.yfmts[tw])
+        else:
+            for i, a in enumerate(axes):
+                nn = [names[i]] if stacked else list(names)
+                ks = {kinds[n] for n in nn}
+                if any(n in data.custom for n in nn):
+                    ks = set()                       # math results: unit unknown
+                self._eng_y(a, "A" if ks == {"current"} else "V" if ks == {"voltage"} else "", False)
+        self.xfmt = EngFormatter(unit=x_unit_for(xname))
+        axes[0].xaxis.set_major_formatter(self.xfmt)
+        axes[-1].set_xlabel(xname or "")
+        for ax in axes:
+            ax.grid(grid, which="both", alpha=0.4)
+        if self.curves and not stacked:
+            self._legend(axes[0], "best", 9)
+        if not self.curves:
+            axes[0].text(0.5, 0.5, "Select variables in the list", transform=axes[0].transAxes,
+                         ha="center", va="center", color="gray")
+        self.relayout()
+
+    # ---- cursors A / B (vertical lines that can be dragged along X) ----------------------
+    CUR_COLORS = ("#d62728", "#1f77b4")
+
+    def fmt_y(self, ax, y):
+        f = self.yfmts.get(ax)
+        if f:
+            return f(y)
+        if self.time:
+            return EngFormatter(places=4, sep="")(y)
+        return f"{y:.5g}{self._suffix(ax)}"
+
+    def draw_cursors(self):
+        for a in self.cur_art:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self.cur_art = []
+        lims = [(ax, ax.get_xlim(), ax.get_ylim()) for ax in self.axes]
+        for k, (name, col) in enumerate(zip("AB", self.CUR_COLORS)):
+            x = self.cursors[k]
+            if x is None:
+                continue
+            for ax in self.axes:
+                self.cur_art.append(ax.axvline(x, color=col, lw=1.3, ls="--", label="_cursor" + name))
+            self.cur_art.append(self.axes[0].text(
+                x, 1.0, name, transform=self.axes[0].get_xaxis_transform(), color=col,
+                ha="center", va="bottom", fontweight="bold"))
+        for ax, xl, yl in lims:              # a cursor must never change the view
+            ax.set_xlim(xl)
+            ax.set_ylim(yl)
+
+    def set_cursor(self, k, x):
+        self.cursors[k] = float(x)
+        self.draw_cursors()
+
+    def default_cursors(self):
+        lo, hi = sorted(self.ax.get_xlim())
+        if self.ax.get_xscale() == "log" and lo > 0:
+            a, b = np.log10(lo), np.log10(hi)
+            self.cursors = [10 ** (a + (b - a) / 3), 10 ** (a + 2 * (b - a) / 3)]
+        else:
+            self.cursors = [lo + (hi - lo) / 3, lo + 2 * (hi - lo) / 3]
+        self.draw_cursors()
+
+    def find_extreme(self, idx, kind):
+        """X of the minimum / maximum of curve number idx inside the visible X window, or None."""
+        if not (0 <= idx < len(self.curves)):
+            return None
+        _, x, y, _ = self.curves[idx]
+        x, y = np.asarray(x, dtype=float), np.real(np.asarray(y, dtype=float))
+        lo, hi = sorted(self.ax.get_xlim())
+        m = np.isfinite(x) & np.isfinite(y) & (x >= lo) & (x <= hi)
+        if not m.any():
+            return None
+        xs, ys = x[m], y[m]
+        return float(xs[int(np.argmin(ys) if kind == "min" else np.argmax(ys))])
+
+    def clear_cursors(self):
+        self.cursors = [None, None]
+        self.draw_cursors()
+
+    def nearest_cursor(self, px):
+        """(index, distance in pixels) of the cursor closest to screen x, or None."""
+        best = None
+        for k, x in enumerate(self.cursors):
+            if x is None:
+                continue
+            d = abs(self.ax.transData.transform((x, 0))[0] - px)
+            if best is None or d < best[1]:
+                best = (k, d)
+        return best
+
+    def cursor_table(self):
+        """-> (header text, rows). Each row: (curve index, (curve, y at A, y at B, delta y)), interpolated at the cursors."""
+        xa, xb = self.cursors
+        if xa is None and xb is None:
+            return "", []
+        xs = lambda v: "-" if v is None else self.xfmt(v)
+        head = f"A:  {xs(xa)}      B:  {xs(xb)}"
+        if xa is not None and xb is not None:
+            dx = xb - xa
+            head += f"      Δx = {self.xfmt(dx)}"
+            if dx != 0 and self.xfmt.unit == "s":
+                head += f"   (1/Δx = {EngFormatter(unit='Hz')(1 / abs(dx))})"
+            elif dx != 0 and self.xfmt.unit == "Hz" and xa > 0 and xb > 0:
+                head += f"   (B/A = {max(xa, xb) / min(xa, xb):.4g}x = {abs(np.log2(xb / xa)):.3g} oct)"
+        rows = []
+        for i, (label, x, y, ax) in enumerate(self.curves):
+            x, y = np.asarray(x, dtype=float), np.real(np.asarray(y, dtype=float))
+            ok = np.isfinite(x) & np.isfinite(y)
+            if not ok.any():
+                continue
+            o = np.argsort(x[ok])
+            xx, yy = x[ok][o], y[ok][o]
+            v = [None if c is None or c < xx[0] or c > xx[-1] else float(np.interp(c, xx, yy))
+                 for c in (xa, xb)]
+            d = None if None in v else v[1] - v[0]
+            band = ""
+            if is_density(label, self.density) and xa is not None and xb is not None:
+                q = band_integral(x, y, xa, xb)
+                band = "-" if q is None else EngFormatter(unit="V", places=4, sep="")(np.sqrt(max(q, 0.0)))
+            rows.append((i, (label,) + tuple("-" if t is None else self.fmt_y(ax, t) for t in (v[0], v[1], d)) + (band,)))
+        return head, rows
+
+    def clear_markers(self):
+        for a in self.markers:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self.markers, self.pts = [], []
+
+
+# --------------------------------------------------------------------------- Smith plotting
+SMITH_GRIDS = ["Auto", "Impedance (Z)", "Admittance (Y)", "Both (ZY)"]
+GRID_STYLE = {   # (grid line colour, label colour) of each grid when both are drawn
+    "Z": ("#e6a5a0", "#a93226"),
+    "Y": ("#9cc3e0", "#1f618d"),
+}
+
+
+def draw_smith_frame(ax):
+    th = np.linspace(0, 2 * np.pi, 721)
+    ax.plot(np.cos(th), np.sin(th), color="black", lw=1.3, zorder=1)
+    ax.plot([-1, 1], [0, 0], color="0.55", lw=0.8, zorder=0)
+
+
+def draw_smith_grid(ax, grid=True, adm=False, color="0.72", lcolor="0.35"):
+    """Impedance grid (R, X circles), or with adm=True the admittance grid (G, B circles).
+    The admittance grid is the impedance grid turned by 180°: Gamma = (1 - y) / (1 + y).
+    Point positions are always the true Gamma, so a short is on the left on both grids."""
+    if not grid:
+        return
+    s = -1.0 if adm else 1.0                         # point reflection through the centre for the Y grid
+    th = np.linspace(0, 2 * np.pi, 721)
+    vals = (0.2, 0.5, 1, 2, 5)
+    for r in vals:                                  # constant-R (or constant-G) circles
+        c, rad = r / (1 + r), 1 / (1 + r)
+        ax.plot(s * (c + rad * np.cos(th)), s * rad * np.sin(th), color=color, lw=0.7, zorder=0)
+    for xv in vals:                                 # constant-X (or constant-B) arcs inside |Gamma| <= 1
+        for sg in (1, -1):
+            cy, rad = 1 / (sg * xv), 1 / xv
+            gx, gy = 1 + rad * np.cos(th), cy + rad * np.sin(th)
+            inside = gx ** 2 + gy ** 2 <= 1 + 1e-9
+            ax.plot(np.where(inside, s * gx, np.nan), np.where(inside, s * gy, np.nan),
+                    color=color, lw=0.7, zorder=0)
+    sym, q = ("g", "b") if adm else ("r", "x")
+    dy = -0.015 if adm else 0.015                   # Y labels under the real axis, Z labels above it
+    for r in (0,) + vals:                           # R (or G) labels on the real axis
+        g = s * (r - 1) / (r + 1)
+        ax.text(g, dy, f"{r:g}", fontsize=7, color=lcolor, ha="center",
+                va="top" if adm else "bottom", clip_on=True)
+    for xv in vals:                                 # X (or B) labels around the circle
+        for sg in (1, -1):
+            g = s * (1j * sg * xv - 1) / (1j * sg * xv + 1)
+            r = 1.07 if not adm else 1.15
+            ax.text(r * g.real, r * g.imag, f"{'+' if sg > 0 else '-'}j{xv:g}", fontsize=7,
+                    color=lcolor, ha="center", va="center", clip_on=True,
+                    fontstyle="italic" if adm else "normal")
+    ax.text(0.01 if not adm else 0.99, 0.99 if not adm else 0.01,      # outside the circle, in the corners
+            "Z grid: r + jx" if not adm else "Y grid: g + jb", transform=ax.transAxes,
+            fontsize=8, color=lcolor, ha="left" if not adm else "right",
+            va="top" if not adm else "bottom", fontweight="bold")
+
+
+def _fmt_c(z, digits=4):
+    if not np.isfinite(z):
+        return "inf"
+    return f"{z.real:.{digits}g}{z.imag:+.{digits}g}j"
+
+
+def _fmt_eng_c(z, unit):
+    """Complex value with engineering units: '20 mS - j3.2 mS';  inf -> '∞'."""
+    if not np.isfinite(z) or abs(z) > 1e15:
+        return "∞"
+    f = EngFormatter(unit=unit, places=3, sep=" ")
+    im = z.imag
+    return f"{f(z.real)} {'-' if im < 0 else '+'} j{f(abs(im))}"
+
+
+class SmithPlotter:
+    def __init__(self, fig):
+        self.fig = fig
+        self.ax = fig.add_subplot(111)
+        self.axes = [self.ax]
+        self.markers = []
+        self.aux = {}       # Line2D -> (x array, gamma array, grid "Z" / "Y")
+        self.legend_mode = "Outside right"     # "Outside right" | "Inside" | "Hidden"
+        self.leg_fig = None
+        self.z0 = 50.0
+        self.xname = None
+        self.xfmt = EngFormatter(unit="")
+
+    def group_of(self, ax):
+        return [ax]
+
+    relayout = Plotter.relayout          # leaves room at the right for an outside legend
+
+    @staticmethod
+    def _curve_kind(nm, kind):
+        """How a variable is turned into Gamma: 'G' (as is), 'Z' or 'Y'."""
+        if kind != "A":
+            return kind
+        return {"Y": "Y", "Z": "Z"}.get(rf_family(nm), "G")
+
+    def plot(self, data, names, kind, z0, grid, grid_mode="Auto", separate=False):
+        """grid_mode: Auto | Impedance (Z) | Admittance (Y) | Both (ZY).
+        Auto: Y parameters are read on the admittance grid, S and Z on the impedance grid.
+        separate=True: one chart per family (S, Z, Y), each with its own grid."""
+        fig = self.fig
+        fig.clear()
+        self.markers, self.aux, self.z0, self.leg_fig = [], {}, z0, None
+        all_h, all_l = [], []
+        skipped, xname = [], None
+        items = []                                  # (name, conversion kind, grid it belongs to)
+        for nm in names:
+            if not np.iscomplexobj(data.deps[nm][1]):
+                skipped.append(nm)
+                continue
+            k = self._curve_kind(nm, kind)
+            own = "Y" if k == "Y" else "Z"
+            if grid_mode.startswith("Imp"):
+                own = "Z"
+            elif grid_mode.startswith("Adm"):
+                own = "Y"
+            items.append((nm, k, own))
+
+        if separate and len({(rf_family(nm) or "other") for nm, _, _ in items}) > 1:
+            fams = []
+            for nm, _, _ in items:
+                f = rf_family(nm) or "other"
+                if f not in fams:
+                    fams.append(f)
+            fams.sort(key=lambda f: "SZY".find(f) if f in "SZY" else 9)
+            groups = [(f, [it for it in items if (rf_family(it[0]) or "other") == f]) for f in fams]
+        else:
+            groups = [(None, items)]
+
+        n = len(groups)
+        ncol = n if n <= 3 else 2
+        nrow = int(np.ceil(n / ncol))
+        axes = [fig.add_subplot(nrow, ncol, i + 1) for i in range(n)]
+        self.axes, self.ax = axes, axes[0]
+
+        for ax, (fam, its) in zip(axes, groups):
+            grids = {own for _, _, own in its} or {"Z"}
+            if grid_mode.startswith("Both"):
+                grids = {"Z", "Y"}
+            both = len(grids) == 2
+            draw_smith_frame(ax)
+            for gname in ("Z", "Y"):
+                if gname in grids:
+                    col, lcol = GRID_STYLE[gname] if both else ("0.72", "0.35")
+                    draw_smith_grid(ax, grid, adm=(gname == "Y"), color=col, lcolor=lcol)
+            for nm, k, own in its:
+                xn, curves = build_series(data, nm)
+                xname = xname or xn
+                for label, x, y in curves:
+                    g = to_gamma(y, k, z0)
+                    if k != "G":
+                        label = f"{label}  ({k}→Γ)"
+                    if both:
+                        label += f"  [{own} grid]"
+                    ls = "--" if (both and own == "Y") else "-"
+                    col = f"C{len(self.aux) % 10}"          # one colour per curve over all charts
+                    (ln,) = ax.plot(g.real, g.imag, lw=1.6, ls=ls, label=label, color=col, zorder=3)
+                    ax.plot(g.real[:1], g.imag[:1], "o", ms=4, mfc="white", mec=ln.get_color(),
+                            label="_start", zorder=4)
+                    self.aux[ln] = (x, g, own)
+            ax.set_xlim(-1.25, 1.25)
+            ax.set_ylim(-1.25, 1.25)
+            ax.set_aspect("equal", adjustable="box")
+            ax.set_xlabel("Re(Γ)")
+            ax.set_ylabel("Im(Γ)")
+            if fam is not None:
+                what = {"S": "S parameters", "Z": "Z parameters", "Y": "Y parameters"}.get(fam, "other")
+                gtxt = " + ".join({"Z": "impedance grid", "Y": "admittance grid"}[gname]
+                                  for gname in ("Z", "Y") if gname in grids)
+                ax.set_title(f"{what} - {gtxt}", fontsize=10)
+            if ax.get_lines() and any(l in self.aux for l in ax.get_lines()):
+                hs, ls_ = ax.get_legend_handles_labels()
+                if both:                            # explain the two grids and the two line styles
+                    from matplotlib.lines import Line2D
+                    hs += [Line2D([], [], color=GRID_STYLE["Z"][1], lw=1.2, ls="-"),
+                           Line2D([], [], color=GRID_STYLE["Y"][1], lw=1.2, ls="--")]
+                    ls_ += ["Z grid (red): solid curves", "Y grid (blue): dashed curves"]
+                if self.legend_mode == "Inside":
+                    ax.legend(hs, ls_, loc="upper right", fontsize=8).set_draggable(True)
+                for h, l in zip(hs, ls_):
+                    if l not in all_l:
+                        all_h.append(h)
+                        all_l.append(l)
+            else:
+                ax.text(0, 0, "Select complex variables\n(S-parameters / impedance)",
+                        ha="center", va="center", color="gray", clip_on=True)
+        self.xname = xname
+        self.xfmt = EngFormatter(unit=x_unit_for(xname))
+        if all_h and self.legend_mode == "Outside right":     # one legend for all charts, beside them
+            self.leg_fig = fig.legend(all_h, all_l, loc="center right", fontsize=8)
+            self.leg_fig.set_draggable(True)
+        self.relayout()
+        return skipped
+
+    def add_marker(self, px, py, ax=None):
+        best = None
+        for ln, (x, g, own) in self.aux.items():
+            a = ln.axes
+            if ax is not None and a is not ax:
+                continue
+            pts = a.transData.transform(np.column_stack([g.real, g.imag]))
+            ok = np.isfinite(pts).all(axis=1)
+            if not ok.any():
+                continue
+            d = np.hypot(pts[:, 0] - px, pts[:, 1] - py)
+            d[~ok] = np.inf
+            i = int(d.argmin())
+            if best is None or d[i] < best[0]:
+                best = (d[i], ln, i)
+        if best is None:
+            return
+        _, ln, i = best
+        a = ln.axes
+        x, g, own = self.aux[ln]
+        gi, mag = g[i], abs(g[i])
+        with np.errstate(all="ignore"):
+            z = self.z0 * (1 + gi) / (1 - gi) if abs(1 - gi) > 1e-12 else complex(np.inf, 0)
+            yv = (1 - gi) / (self.z0 * (1 + gi)) if abs(1 + gi) > 1e-12 else complex(np.inf, 0)
+            vswr = (1 + mag) / (1 - mag) if mag < 1 else float("inf")
+            mag_db = 20 * np.log10(max(mag, 1e-300))
+        zl = f"Z = {_fmt_eng_c(z, 'Ω')}"
+        yl = f"Y = {_fmt_eng_c(yv, 'S')}"
+        first, second = (yl, zl) if own == "Y" else (zl, yl)      # the value of the curve's own grid first
+        text = (f"{ln.get_label()}\n"
+                f"{'f' if x_unit_for(self.xname) == 'Hz' else 'x'} = {self.xfmt(x[i])}\n"
+                f"Γ = {_fmt_c(gi)}\n"
+                f"|Γ| = {mag_db:.2f} dB, ∠ {np.degrees(np.angle(gi)):.1f}°   VSWR = {vswr:.3g}\n"
+                f"{first}   ◄ {own} grid\n"
+                f"{second}\n"
+                f"(Z0 = {self.z0:g} Ω)")
+        (pt,) = a.plot([gi.real], [gi.imag], "o", color="black", markersize=5,
+                       label="_marker", zorder=5)
+        ann = a.annotate(text, xy=(gi.real, gi.imag), xytext=(14, 14), textcoords="offset points",
+                         fontsize=8, zorder=6,
+                         bbox=dict(boxstyle="round", fc="lightyellow", ec="gray"),
+                         arrowprops=dict(arrowstyle="->"))
+        self.markers += [pt, ann]
+
+    def clear_markers(self):
+        for a in self.markers:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self.markers = []
+
+
+# --------------------------------------------------------------------------- GUI
+ICON_PNG_B64 = (
+    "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"
+)
+
+
+
+# --------------------------------------------------------------------------- FFT of time-domain data
+_WIN_COEF = {                      # cosine-sum windows: w(k) = sum (-1)^i a_i cos(2 pi i k / N)
+    "Rectangular": [1.0],
+    "Hann": [0.5, 0.5],
+    "Hamming": [0.54, 0.46],
+    "Blackman": [0.42, 0.5, 0.08],
+    "Blackman-Harris": [0.35875, 0.48829, 0.14128, 0.01168],
+    "Flat-top": [0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368],
+}
+FFT_WINDOWS = list(_WIN_COEF)
+
+
+def fft_window(name, n):
+    k = np.arange(n)
+    return sum(((-1) ** i) * a * np.cos(2 * np.pi * i * k / n) for i, a in enumerate(_WIN_COEF[name]))
+
+
+def fft_spectrum(t, y, window="Hann", n=None, t0=None, t1=None, remove_dc=True):
+    """Single-sided amplitude spectrum (peak amplitude of each sine) of y(t) between t0 and t1.
+    Simulator time steps are not uniform, so the data is first interpolated onto n equal steps.
+    -> (f, amp, dc, info)"""
+    t, y = np.asarray(t, dtype=float), np.real(np.asarray(y))
+    t0 = t[0] if t0 is None else t0
+    t1 = t[-1] if t1 is None else t1
+    m = np.isfinite(t) & np.isfinite(y) & (t >= min(t0, t1)) & (t <= max(t0, t1))
+    ts, ys = t[m], y[m]
+    if len(ts) < 8 or ts[-1] <= ts[0]:
+        raise ValueError("Too few points in the chosen time window")
+    span = float(ts[-1] - ts[0])
+    if not n:
+        n = int(2 ** np.ceil(np.log2(max(4096, 2 * len(ts)))))
+    n = int(min(max(n, 64), 2 ** 21))
+    tu = ts[0] + span * np.arange(n) / n                 # N points, the window is treated as one period
+    yu = np.interp(tu, ts, ys)
+    dc = float(np.mean(yu))
+    if remove_dc:
+        yu = yu - dc
+    w = fft_window(window, n)
+    Y = np.fft.rfft(yu * w)
+    amp = np.abs(Y) / np.sum(w) * 2.0
+    amp[0] /= 2.0
+    if n % 2 == 0:
+        amp[-1] /= 2.0
+    f = np.fft.rfftfreq(n, d=span / n)
+    return f, amp, dc, {"n": n, "span": span, "df": 1.0 / span, "fs": n / span, "samples": int(len(ts))}
+
+
+def _refine_peak(f, amp, k):
+    """Peak frequency and amplitude near bin k (parabola through the log magnitudes)."""
+    if 1 <= k < len(amp) - 1 and amp[k - 1] > 0 and amp[k] > 0 and amp[k + 1] > 0:
+        a, b, c = np.log(amp[k - 1]), np.log(amp[k]), np.log(amp[k + 1])
+        den = a - 2 * b + c
+        d = 0.5 * (a - c) / den if den != 0 else 0.0
+        d = float(np.clip(d, -1, 1))
+        return (k + d) * (f[1] - f[0]), float(np.exp(b - 0.25 * (a - c) * d))
+    return float(f[k]), float(amp[k])
+
+
+def fft_analyze(f, amp, f0=None, nharm=9):
+    """Fundamental and harmonics -> dict(f0, a0, harmonics=[(n, f, a)], thd) (thd as a ratio).
+    f0 None: the largest peak above the first few bins."""
+    df = f[1] - f[0]
+    if f0 is None:
+        k0 = int(np.argmax(amp[3:])) + 3 if len(amp) > 4 else int(np.argmax(amp))
+    else:
+        k0 = int(round(f0 / df))
+    k0 = max(1, min(k0, len(amp) - 2))
+    # follow the local maximum so a rough f0 still finds the real peak
+    lo, hi = max(1, k0 - 2), min(len(amp) - 1, k0 + 3)
+    k0 = lo + int(np.argmax(amp[lo:hi]))
+    fa, a0 = _refine_peak(f, amp, k0)
+    harm = []
+    for h in range(2, nharm + 2):
+        kh = int(round(h * fa / df))
+        if kh + 2 >= len(amp):
+            break
+        lo, hi = max(1, kh - 2), min(len(amp) - 1, kh + 3)
+        k = lo + int(np.argmax(amp[lo:hi]))
+        fh, ah = _refine_peak(f, amp, k)
+        harm.append((h, fh, ah))
+    thd = float(np.sqrt(sum(a * a for _, _, a in harm)) / a0) if a0 > 0 and harm else float("nan")
+    return {"f0": fa, "a0": a0, "harmonics": harm, "thd": thd}
+
+
+def run_gui(path=None):
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+    class View:
+        """One tab: figure + canvas + toolbar + its own mouse handlers."""
+
+        def __init__(self, parent, kind, on_marker=None, on_cursor=None):
+            self.kind = kind
+            self.on_marker = on_marker
+            self.on_cursor = on_cursor
+            self._drag = None
+            self.zoom_mode = "XY"          # wheel zoom: "XY" | "X only" | "Y only"
+            self.fig = Figure(figsize=(8, 6), dpi=100)
+            self.plotter = Plotter(self.fig) if kind == "xy" else SmithPlotter(self.fig)
+            self.canvas = FigureCanvasTkAgg(self.fig, master=parent)
+            self.toolbar = NavigationToolbar2Tk(self.canvas, parent)
+            self.toolbar.update()
+            self.canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+            self.canvas.mpl_connect("scroll_event", self.on_scroll)
+            self.canvas.mpl_connect("button_press_event", self.on_click)
+            self.canvas.mpl_connect("resize_event", self.on_resize)
+            self.canvas.mpl_connect("motion_notify_event", self.on_motion)
+            self.canvas.mpl_connect("button_release_event", self.on_release)
+
+        def refresh(self):
+            self.canvas.draw_idle()
+            self.toolbar.update()          # forget old zoom history ...
+            self.toolbar.push_current()    # ... and make the fresh full view the "home" view
+
+        def on_scroll(self, ev):
+            ax = ev.inaxes
+            if ax is None or ev.xdata is None:
+                return
+            factor = 0.8 if ev.button == "up" else 1.25
+            key = ev.key or ""
+            if self.kind == "smith":
+                both, ctrl, shift = True, False, False
+            else:
+                st = getattr(getattr(ev, "guiEvent", None), "state", 0)
+                st = st if isinstance(st, int) else 0
+                ctrl = "control" in key or "ctrl" in key or bool(st & 0x4)     # Tk modifier bits
+                shift = "shift" in key or bool(st & 0x1)
+                if ctrl and shift:
+                    ctrl = shift = False
+                if not (ctrl or shift):                                       # the "Wheel zoom" selector
+                    ctrl, shift = self.zoom_mode == "X only", self.zoom_mode == "Y only"
+                both = not (ctrl or shift)
+            if both or ctrl:
+                ax.set_xlim(*zoomed_limits(ax.get_xlim(), ev.xdata, factor, ax.get_xscale() == "log"))
+            if both or shift:
+                group = self.plotter.group_of(ax) if self.kind == "xy" else [ax]
+                for a in group:                      # twin Y axes zoom around the same screen point
+                    yd = a.transData.inverted().transform((ev.x, ev.y))[1]
+                    a.set_ylim(*zoomed_limits(a.get_ylim(), yd, factor, a.get_yscale() == "log"))
+            self.canvas.draw_idle()
+
+        def on_resize(self, ev):
+            if hasattr(self.plotter, "relayout") and self.plotter.leg_fig is not None:
+                self.plotter.relayout()
+
+        def _over_legend(self, ev):
+            legs = list(self.fig.legends) + [a.get_legend() for a in self.fig.axes if a.get_legend()]
+            return any(lg.contains(ev)[0] for lg in legs)
+
+        def _move_cursor(self, ev):
+            pl = self.plotter
+            x = pl.ax.transData.inverted().transform((ev.x, ev.y))[0]
+            pl.set_cursor(self._drag, x)
+            self.canvas.draw_idle()
+            if self.on_cursor:
+                self.on_cursor(pl)
+
+        def on_motion(self, ev):
+            if self._drag is not None and ev.x is not None:
+                self._move_cursor(ev)
+
+        def on_release(self, ev):
+            self._drag = None
+
+        def on_click(self, ev):
+            if str(self.toolbar.mode) or ev.x is None or self._over_legend(ev):
+                return
+            if self.kind == "xy":
+                pl = self.plotter
+                if ev.button == 3 and ev.inaxes is not None:        # right button: place / move a cursor
+                    if pl.cursors[0] is None:
+                        self._drag = 0
+                    elif pl.cursors[1] is None:
+                        self._drag = 1
+                    else:
+                        self._drag = pl.nearest_cursor(ev.x)[0]
+                    self._move_cursor(ev)
+                    return
+                if ev.button == 1:                                   # left button on a cursor line: drag it
+                    near = pl.nearest_cursor(ev.x)
+                    if near and near[1] <= 8:
+                        self._drag = near[0]
+                        return
+            if ev.inaxes is None or ev.button != 1:
+                return
+            self.plotter.add_marker(ev.x, ev.y, ev.inaxes)
+            self.canvas.draw_idle()
+            if self.on_marker and hasattr(self.plotter, "delta_text"):
+                self.on_marker(self.plotter)
+
+        def clear_markers(self):
+            self.plotter.clear_markers()
+            self.canvas.draw_idle()
+
+    class App:
+        HINT = ("Wheel: zoom (XY: Ctrl = X only, Shift = Y only)  |  Toolbar magnifier: zoom rectangle  |  "
+                "Left click: point marker  |  Right click / drag: cursors A, B")
+        HINT_T = ("Wheel: zoom (Ctrl = X only, Shift = Y only)  |  Toolbar magnifier: zoom rectangle  |  "
+                  "Left click two points: Δt, 1/Δt, ΔV  |  Right click / drag: cursors A, B  |  Table = min/max/mean/RMS of the visible window")
+
+        def __init__(self, root):
+            self.root = root
+            self.path, self.data = None, None
+            self.math_defs = []            # (name, expression, axis side) of the Math variables
+            self.term_defs = []            # (tag, z_ref, loads, z_new, names) of "Port loads..."
+            root.title("RF results viewer")
+            root.geometry("1250x760")
+
+            top = ttk.Frame(root)
+            top.pack(side="top", fill="x", padx=6, pady=4)
+            ttk.Button(top, text="Open...", command=self.open_file).pack(side="left")
+            ttk.Button(top, text="Reload", command=self.reload).pack(side="left", padx=(4, 4))
+            ttk.Button(top, text="Reset view", command=self.replot).pack(side="left", padx=(0, 10))
+
+            ttk.Label(top, text="X unit (CSV):").pack(side="left")
+            self.xunit = tk.StringVar(value="Auto")
+            cu = ttk.Combobox(top, textvariable=self.xunit, values=list(X_UNITS), state="readonly", width=6)
+            cu.pack(side="left", padx=(2, 10))
+            cu.bind("<<ComboboxSelected>>", lambda e: self.reload())
+
+            self.logx = tk.BooleanVar(value=True)
+            self.logy = tk.BooleanVar(value=False)
+            self.grid = tk.BooleanVar(value=True)
+            self.unwrap = tk.BooleanVar(value=False)
+            self.by_family = tk.BooleanVar(value=True)
+            self.ac_opts = ttk.Frame(top)            # options that only make sense for AC / frequency data
+            self.ac_opts.pack(side="left")
+            for text, var in (("Log X", self.logx), ("Log Y", self.logy), ("Unwrap phase", self.unwrap),
+                              ("Separate S / Y / Z graphs", self.by_family)):
+                ttk.Checkbutton(self.ac_opts, text=text, variable=var, command=self.replot).pack(side="left", padx=2)
+            self.grid_cb = ttk.Checkbutton(top, text="Grid", variable=self.grid, command=self.replot)
+            self.grid_cb.pack(side="left", padx=2)
+            self.legend_v = tk.StringVar(value="Outside right")
+            ttk.Label(top, text="Legend").pack(side="left", padx=(8, 2))
+            lc = ttk.Combobox(top, textvariable=self.legend_v, values=["Outside right", "Inside", "Hidden"],
+                              state="readonly", width=12)
+            lc.pack(side="left")
+            lc.bind("<<ComboboxSelected>>", lambda e: self.replot())
+            self.zoom_v = tk.StringVar(value="XY")
+            ttk.Label(top, text="Wheel zoom").pack(side="left", padx=(8, 2))
+            zc = ttk.Combobox(top, textvariable=self.zoom_v, values=["XY", "X only", "Y only"],
+                              state="readonly", width=7)
+            zc.pack(side="left")
+
+            def _set_zoom(e=None):
+                for v in (self.xy, self.smith):
+                    v.zoom_mode = self.zoom_v.get()
+                zc.selection_clear()
+            zc.bind("<<ComboboxSelected>>", _set_zoom)
+            self.split = tk.BooleanVar(value=True)
+            ttk.Checkbutton(top, text="Separate Y axis for V / I", variable=self.split,
+                            command=self.replot).pack(side="left", padx=2)
+            self.auto_reload = tk.BooleanVar(value=False)
+            ttk.Checkbutton(top, text="Auto reload", variable=self.auto_reload).pack(side="left", padx=(8, 2))
+            self._sig, self._pending = None, None
+            root.after(1000, self._poll_file)
+            self.cur_on = tk.BooleanVar(value=False)
+            ttk.Checkbutton(top, text="Cursors A/B", variable=self.cur_on,
+                            command=self.toggle_cursors).pack(side="left", padx=(8, 2))
+            ttk.Button(top, text="Clear markers", command=self.clear_markers).pack(side="left", padx=10)
+
+            top2 = ttk.Frame(root)
+            top2.pack(side="top", fill="x", padx=6, pady=(0, 4))
+
+            # --- AC bar (frequency-domain data)
+            self.ac_bar = ttk.Frame(top2)
+            self.ac_bar.pack(side="left")
+            ttk.Label(self.ac_bar, text="XY graphs (stacked):").pack(side="left")
+            self.panel_vars = {}
+            for key, text in PANEL_CHOICES:
+                v = tk.BooleanVar(value=key in ("dB", "Phase [deg]"))
+                self.panel_vars[key] = v
+                ttk.Checkbutton(self.ac_bar, text=text, variable=v, command=self.replot).pack(side="left", padx=2)
+            self.last_kind = None
+            ttk.Label(self.ac_bar, text="     Smith input:").pack(side="left")
+            self.skind = tk.StringVar(value=SMITH_KINDS[0])
+            cs = ttk.Combobox(self.ac_bar, textvariable=self.skind, values=SMITH_KINDS, state="readonly", width=15)
+            cs.pack(side="left", padx=(2, 6))
+            cs.bind("<<ComboboxSelected>>", lambda e: self.replot())
+            ttk.Label(self.ac_bar, text="Z0 [ohm]:").pack(side="left")
+            self.z0var = tk.StringVar(value="50")
+            ez = ttk.Entry(self.ac_bar, textvariable=self.z0var, width=6)
+            ez.pack(side="left", padx=(2, 8))
+            ez.bind("<Return>", lambda e: self.replot())
+            ez.bind("<FocusOut>", lambda e: self.replot())
+            ttk.Label(self.ac_bar, text="Smith grid:").pack(side="left")
+            self.sgrid = tk.StringVar(value=SMITH_GRIDS[0])
+            cg = ttk.Combobox(self.ac_bar, textvariable=self.sgrid, values=SMITH_GRIDS, state="readonly", width=14)
+            cg.pack(side="left", padx=(2, 6))
+            cg.bind("<<ComboboxSelected>>", lambda e: self.replot())
+            self.smith_sep = tk.BooleanVar(value=False)
+            ttk.Checkbutton(self.ac_bar, text="Smith chart per S / Y / Z", variable=self.smith_sep,
+                            command=self.replot).pack(side="left", padx=2)
+
+            # --- TRAN bar (time-domain data); shown instead of the AC bar
+            self.tr_bar = ttk.Frame(top2)
+            ttk.Label(self.tr_bar, text="Time-domain (TRAN)   Layout:").pack(side="left")
+            self.layout = tk.StringVar(value="Overlay")
+            cl = ttk.Combobox(self.tr_bar, textvariable=self.layout, values=["Overlay", "Stacked"],
+                              state="readonly", width=9)
+            cl.pack(side="left", padx=(2, 12))
+            cl.bind("<<ComboboxSelected>>", lambda e: self.replot())
+            self.show_meas = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.tr_bar, text="Measurements table (visible window)",
+                            variable=self.show_meas, command=self._place_meas).pack(side="left", padx=4)
+            ttk.Button(self.tr_bar, text="FFT...", command=self.open_fft).pack(side="left", padx=10)
+            self.time_mode = None
+
+            # status line and measurement table are packed BEFORE the body so they are never squeezed out
+            self.status = tk.StringVar(value=self.HINT)
+            ttk.Label(root, textvariable=self.status, anchor="w").pack(side="bottom", fill="x", padx=6, pady=2)
+            self.meas_frame = ttk.Frame(root)
+            cols = ("var", "min", "max", "pkpk", "mean", "rms")
+            heads = {"var": "Variable", "min": "Min", "max": "Max", "pkpk": "Pk-Pk", "mean": "Mean", "rms": "RMS"}
+            self.meas = ttk.Treeview(self.meas_frame, columns=cols, show="headings", height=3)
+            for c in cols:
+                self.meas.heading(c, text=heads[c])
+                self.meas.column(c, width=200 if c == "var" else 110, anchor="w" if c == "var" else "e")
+            self.meas.pack(fill="x")
+
+            self.cur_frame = ttk.Frame(root)
+            self.cur_head = tk.StringVar()
+            ttk.Label(self.cur_frame, textvariable=self.cur_head, anchor="w",
+                      font=("TkDefaultFont", 10, "bold")).pack(fill="x")
+            jb = ttk.Frame(self.cur_frame)
+            jb.pack(fill="x", pady=(0, 2))
+            ttk.Label(jb, text="Jump cursor").pack(side="left")
+            self.jump_c = tk.StringVar(value="A")
+            ttk.Combobox(jb, textvariable=self.jump_c, values=["A", "B"], state="readonly",
+                         width=3).pack(side="left", padx=3)
+            ttk.Label(jb, text="to the").pack(side="left")
+            ttk.Button(jb, text="Min", width=6, command=lambda: self.jump("min")).pack(side="left", padx=2)
+            ttk.Button(jb, text="Max", width=6, command=lambda: self.jump("max")).pack(side="left", padx=2)
+            ttk.Label(jb, text="of the curve selected in the table (first row if none), visible window only",
+                      foreground="gray").pack(side="left", padx=6)
+            ccols = ("curve", "a", "b", "d", "i")
+            cheads = {"curve": "Curve", "a": "Y at A", "b": "Y at B", "d": "Δ (B - A)",
+                      "i": "Noise A→B (rms)"}
+            cw = ttk.Frame(self.cur_frame)
+            cw.pack(fill="x")
+            csb = ttk.Scrollbar(cw, orient="vertical")
+            self.cur_tab = ttk.Treeview(cw, columns=ccols, show="headings", height=3, yscrollcommand=csb.set)
+            csb.config(command=self.cur_tab.yview)
+            for c in ccols:
+                self.cur_tab.heading(c, text=cheads[c])
+                self.cur_tab.column(c, width=220 if c == "curve" else 140, anchor="w" if c == "curve" else "e")
+            self.cur_tab.pack(side="left", fill="x", expand=True)
+            csb.pack(side="left", fill="y")
+
+            self.body = ttk.Frame(root)
+            self.body.pack(side="top", fill="both", expand=True)
+            body = self.body
+            left = ttk.Frame(body)
+            left.pack(side="left", fill="y", padx=(6, 0))
+            ttk.Label(left, text="Variables (Ctrl/Shift = multi)").pack(anchor="w")
+            bf = ttk.Frame(left)
+            bf.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf, text="Select all", command=self.select_all).pack(side="left", expand=True, fill="x")
+            ttk.Button(bf, text="Clear", command=self.select_none).pack(side="left", expand=True, fill="x")
+            bf2 = ttk.Frame(left)
+            bf2.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf2, text="Math...", command=self.open_math).pack(side="left", expand=True, fill="x")
+            ttk.Button(bf2, text="Remove math", command=self.remove_selected_math).pack(side="left", expand=True, fill="x")
+            bf3 = ttk.Frame(left)
+            bf3.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf3, text="Port loads (R, L, C)...", command=self.open_loads).pack(side="left", expand=True, fill="x")
+            lf = ttk.Frame(left)
+            lf.pack(fill="y", expand=True)
+            sb = ttk.Scrollbar(lf, orient="vertical")
+            self.lb = tk.Listbox(lf, selectmode="extended", exportselection=False,
+                                 width=24, yscrollcommand=sb.set)
+            sb.config(command=self.lb.yview)
+            self.lb.pack(side="left", fill="y", expand=True)
+            sb.pack(side="left", fill="y")
+            self.lb.bind("<<ListboxSelect>>", lambda e: self.on_select())
+
+            self.nb = ttk.Notebook(body)
+            self.nb.pack(side="left", fill="both", expand=True)
+            self.f_xy, self.f_sm = ttk.Frame(self.nb), ttk.Frame(self.nb)
+            self.nb.add(self.f_xy, text="  XY  ")
+            self.nb.add(self.f_sm, text="  Smith chart  ")
+            self.xy = View(self.f_xy, "xy", on_marker=self.show_delta, on_cursor=self.show_cursors)
+            self.smith = View(self.f_sm, "smith")
+
+        # -- data ---------------------------------------------------------------
+        def open_file(self):
+            start = os.path.dirname(self.path) if self.path else os.getcwd()
+            p = filedialog.askopenfilename(
+                title="Open results file", initialdir=start,
+                filetypes=[("Qucs-S / QSPICE / LTspice / ngspice / CSV results", "*.dat *.ngspice *.qraw *.raw *.csv *.txt"),
+                           ("All files", "*.*")])
+            if p:
+                self.load(p)
+
+        def _file_sig(self):
+            try:
+                st = os.stat(self.path)
+                return (st.st_mtime_ns, st.st_size)
+            except (OSError, TypeError):
+                return None
+
+        def _poll_file(self):
+            """'Auto reload': follow a file the simulator is writing (reload when it stopped changing)."""
+            try:
+                if self.auto_reload.get() and self.path:
+                    sig = self._file_sig()
+                    if sig and sig != self._sig:
+                        if sig == self._pending:               # unchanged for one more second: the write is done
+                            self._pending = None
+                            self.load(self.path, quiet=True)
+                            self._sig = self._file_sig()
+                        else:
+                            self._pending = sig
+                    else:
+                        self._pending = None
+            finally:
+                self.root.after(1000, self._poll_file)
+
+        def reload(self):
+            if self.path:
+                self.load(self.path)
+
+        def load(self, p, quiet=False):
+            try:
+                data = load_any(p, self.xunit.get())
+            except Exception as e:
+                if quiet:
+                    return False
+                messagebox.showerror("Error reading file", f"{p}\n\n{e}")
+                return False
+            if data.op:                                   # operating point: show the numbers, keep the current plot
+                self.show_op(p, data.op)
+                return
+            defs = self.math_defs if p == self.path else []
+            self.math_defs = []
+            for nm, ex, sd in defs:                        # keep the Math variables when the same file is reloaded
+                try:
+                    add_math(data, nm, ex, sd)
+                    self.math_defs.append((nm, ex, sd))
+                except Exception:
+                    pass
+            tdefs = self.term_defs if p == self.path else []
+            self.term_defs = []
+            for tg, zr, ld, zn, _nm, sc in tdefs:           # keep the port loads when the same file is reloaded
+                try:
+                    self.term_defs.append((tg, zr, ld, zn, add_terminated(data, tg, zr, ld, zn, sc), sc))
+                except Exception:
+                    pass
+            names = plottable_names(data)
+            if not names:
+                messagebox.showwarning("Nothing to plot", "No plottable variables found in this file.")
+                return
+            old = {self.lb.get(i) for i in self.lb.curselection()}
+            if p != self.path:
+                self._reset_cursors()
+            self.path, self.data = p, data
+            self.lb.delete(0, "end")
+            for n in names:
+                self.lb.insert("end", n)
+            keep = [i for i, n in enumerate(names) if n in old]
+            if not keep:
+                if (data.stepped or data.noise) and data.suggest:     # many steps x many variables is unreadable: start with the suggested one
+                    keep = [i for i, n in enumerate(names) if n in data.suggest]
+                elif data.stepped:                    # stepped, no suggestion: the output node only
+                    volts = [i for i, n in enumerate(names) if var_kind(data, n) == "voltage"] or [0]
+                    keep = [next((i for i in volts if "out" in names[i].lower()), volts[-1])]
+                elif data.deps[names[0]][0][0].lower() == "time":
+                    keep = list(range(len(names)))    # time-domain: show every test point together
+                else:                                 # default: all complex variables (or the first one)
+                    keep = ([i for i, n in enumerate(names) if np.iscomplexobj(data.deps[n][1])]
+                            or [i for i, n in enumerate(names) if "spectrum" in n.lower() and "[" not in n]
+                            or [0])
+            for i in keep:
+                self.lb.selection_set(i)
+            self.logx.set("freq" in data.deps[names[0]][0][0].lower())
+            self.root.title(f"RF results viewer - {os.path.basename(p)}")
+            self._sig = self._file_sig()
+            self._apply_mode()
+            self._auto_panels()
+            self.replot()
+
+        # -- FFT ----------------------------------------------------------------
+        def open_fft(self):
+            pl = self.xy.plotter
+            curves = [(lb, x, y) for lb, x, y, _ in pl.curves]
+            if not self.data or not self.time_mode or not curves:
+                messagebox.showinfo("FFT", "FFT works on time-domain (TRAN) data: select variables first.")
+                return
+            dlg = tk.Toplevel(self.root)
+            dlg.title("FFT - " + os.path.basename(self.path or ""))
+            dlg.geometry("1100x760")
+            fig = Figure(figsize=(8, 4.6), dpi=100)
+            ax = fig.add_subplot(111)
+
+            ctl = ttk.Frame(dlg)
+            ctl.pack(side="top", fill="x", padx=6, pady=4)
+            lf = ttk.Frame(ctl)
+            lf.pack(side="left")
+            ttk.Label(lf, text="Curves (Ctrl/Shift = several)").pack(anchor="w")
+            lbx = tk.Listbox(lf, selectmode="extended", height=6, width=30, exportselection=False)
+            sbx = ttk.Scrollbar(lf, orient="vertical", command=lbx.yview)
+            lbx.config(yscrollcommand=sbx.set)
+            lbx.pack(side="left")
+            sbx.pack(side="left", fill="y")
+            for lb, _, _ in curves:
+                lbx.insert("end", lb)
+            lbx.selection_set(0)
+
+            v_win = tk.StringVar(value="Hann")
+            v_n = tk.StringVar(value="Auto")
+            v_vis = tk.BooleanVar(value=True)
+            v_dc = tk.BooleanVar(value=True)
+            v_log = tk.BooleanVar(value=True)
+            v_db = tk.BooleanVar(value=True)
+            v_fmax, v_f0, v_nh = tk.StringVar(), tk.StringVar(), tk.StringVar(value="9")
+            msg = tk.StringVar()
+
+            g = ttk.Frame(ctl)
+            g.pack(side="left", padx=12)
+
+            def row(r, c, label, widget):
+                ttk.Label(g, text=label).grid(row=r, column=c * 2, sticky="e", padx=(8, 2), pady=1)
+                widget.grid(row=r, column=c * 2 + 1, sticky="w", pady=1)
+
+            row(0, 0, "Window", ttk.Combobox(g, textvariable=v_win, values=FFT_WINDOWS, state="readonly", width=15))
+            row(1, 0, "Points", ttk.Combobox(g, textvariable=v_n, state="readonly", width=9,
+                                             values=["Auto", "4096", "16384", "65536", "262144", "1048576"]))
+            row(0, 1, "Fundamental f0 [Hz]", ttk.Entry(g, textvariable=v_f0, width=11))
+            row(1, 1, "Harmonics (THD)", ttk.Spinbox(g, from_=2, to=40, textvariable=v_nh, width=5))
+            row(0, 2, "Max frequency [Hz]", ttk.Entry(g, textvariable=v_fmax, width=11))
+            ttk.Checkbutton(g, text="Only the visible time window", variable=v_vis).grid(row=2, column=0, columnspan=3, sticky="w", padx=8)
+            ttk.Checkbutton(g, text="Remove DC", variable=v_dc).grid(row=2, column=3, sticky="w")
+            ttk.Checkbutton(g, text="Log frequency", variable=v_log).grid(row=2, column=4, sticky="w", padx=8)
+            ttk.Checkbutton(g, text="Amplitude in dB", variable=v_db).grid(row=2, column=5, sticky="w")
+            ttk.Button(ctl, text="Compute", command=lambda: compute()).pack(side="right", padx=6)
+            ttk.Label(dlg, textvariable=msg, anchor="w", foreground="gray").pack(side="top", fill="x", padx=8)
+
+            tab = ttk.Treeview(dlg, columns=("c", "f0", "a0", "dc", "thd", "thdb", "h"), show="headings", height=4)
+            for c, h, w in (("c", "Curve", 230), ("f0", "Fundamental", 110), ("a0", "Amplitude (peak)", 120),
+                            ("dc", "DC", 90), ("thd", "THD", 90), ("thdb", "THD [dB]", 80), ("h", "Harmonics: 2nd, 3rd, 4th, 5th (dBc)", 360)):
+                tab.heading(c, text=h)
+                tab.column(c, width=w, anchor="w" if c in ("c", "h") else "e")
+            tab.pack(side="bottom", fill="x", padx=6, pady=4)
+
+            canvas = FigureCanvasTkAgg(fig, master=dlg)
+            tb = NavigationToolbar2Tk(canvas, dlg)
+            tb.update()
+            canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+            note = {"a": None}
+
+            def compute(*_):
+                ax.clear()
+                tab.delete(*tab.get_children())
+                note["a"] = None
+                sel = list(lbx.curselection()) or [0]
+                t_lo, t_hi = (sorted(self.xy.plotter.ax.get_xlim()) if v_vis.get() else (None, None))
+                try:
+                    n = None if v_n.get() == "Auto" else int(v_n.get())
+                    f0_in = float(v_f0.get()) if v_f0.get().strip() else None
+                    fmax = float(v_fmax.get()) if v_fmax.get().strip() else None
+                    nh = max(2, min(40, int(float(v_nh.get() or 9))))
+                except ValueError:
+                    msg.set("Numbers are expected in Points / f0 / Max frequency / Harmonics")
+                    canvas.draw_idle()
+                    return
+                info = None
+                for j, i in enumerate(sel):
+                    lb, x, y = curves[i]
+                    try:
+                        f, amp, dc, info = fft_spectrum(x, y, v_win.get(), n, t_lo, t_hi, v_dc.get())
+                    except ValueError as e:
+                        msg.set(f"{lb}: {e}")
+                        continue
+                    res = fft_analyze(f, amp, f0_in, nh)
+                    col = f"C{j % 10}"
+                    fp, ap = f[1:], amp[1:]
+                    if v_db.get():
+                        with np.errstate(divide="ignore"):
+                            yy = np.where(ap > 0, 20 * np.log10(np.where(ap > 0, ap, 1.0)), np.nan)
+                    else:
+                        yy = ap
+                    ax.plot(fp, yy, color=col, lw=1.0, label=lb)
+                    pts = [(res["f0"], res["a0"])] + [(fh, ah) for _, fh, ah in res["harmonics"]]
+                    pf = np.array([p[0] for p in pts])
+                    pa = np.array([p[1] for p in pts])
+                    ax.plot(pf, 20 * np.log10(np.maximum(pa, 1e-300)) if v_db.get() else pa, "o", ms=4, color=col, mfc="none")
+                    dbc = lambda a: f"{20 * np.log10(max(a, 1e-300) / res['a0']):.1f}"
+                    hs = ", ".join(dbc(a) for _, _, a in res["harmonics"][:4])
+                    thd = res["thd"]
+                    tab.insert("", "end", values=(
+                        lb, EngFormatter(unit="Hz", places=4, sep="")(res["f0"]),
+                        EngFormatter(places=4, sep="")(res["a0"]), EngFormatter(places=3, sep="")(dc),
+                        "-" if np.isnan(thd) else f"{100 * thd:.4g} %", "-" if np.isnan(thd) or thd <= 0 else f"{20 * np.log10(thd):.1f}", hs))
+                ax.set_xlabel("Frequency")
+                ax.set_ylabel("Amplitude [dB re 1 unit, peak]" if v_db.get() else "Amplitude (peak)")
+                ax.set_xscale("log" if v_log.get() else "linear")
+                if v_log.get():
+                    ax.xaxis.set_major_formatter(EngLogFormatter(unit="Hz"))
+                    ax.xaxis.set_minor_formatter(EngLogFormatter(unit="Hz"))
+                else:
+                    ax.xaxis.set_major_formatter(EngFormatter(unit="Hz"))
+                if info:
+                    top = fmax if fmax else info["fs"] / 2
+                    ax.set_xlim(info["df"] if v_log.get() else 0, top)
+                    if v_db.get():
+                        ymax = ax.get_ylim()[1]
+                        ax.set_ylim(max(ax.get_ylim()[0], ymax - 160), ymax + 5)
+                    msg.set(f"{info['samples']} simulator points in the window -> {info['n']} equal steps; "
+                            f"window {EngFormatter(unit='s')(info['span'])}, resolution {EngFormatter(unit='Hz')(info['df'])}, "
+                            f"Nyquist {EngFormatter(unit='Hz')(info['fs'] / 2)}.   Click a point for its values. "
+                            "THD is exact when the window holds whole periods (zoom the main graph first).")
+                ax.grid(True, which="both", alpha=0.4)
+                if ax.get_lines():
+                    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0,
+                              fontsize=8).set_draggable(True)
+                fig.tight_layout()
+                canvas.draw_idle()
+
+            def click(ev):
+                if ev.inaxes is not ax or ev.button != 1 or str(tb.mode):
+                    return
+                hit = nearest_point(ax, ev.x, ev.y)
+                if hit is None:
+                    return
+                label, hx, hy = hit
+                if note["a"] is not None:
+                    try:
+                        note["a"].remove()
+                    except Exception:
+                        pass
+                val = f"{hy:.5g} dB" if v_db.get() else EngFormatter(places=4, sep="")(hy)
+                note["a"] = ax.annotate(f"{label}\n{EngFormatter(unit='Hz', places=5, sep='')(hx)}\n{val}", (hx, hy),
+                                        xytext=(12, 12), textcoords="offset points", fontsize=8,
+                                        bbox=dict(boxstyle="round", fc="lightyellow", ec="gray"),
+                                        arrowprops=dict(arrowstyle="->"))
+                canvas.draw_idle()
+
+            canvas.mpl_connect("button_press_event", click)
+            for w in g.winfo_children():
+                if isinstance(w, (ttk.Combobox, ttk.Spinbox)):
+                    w.bind("<<ComboboxSelected>>", compute)
+                    w.bind("<Return>", compute)
+                elif isinstance(w, ttk.Entry):
+                    w.bind("<Return>", compute)
+                elif isinstance(w, ttk.Checkbutton):
+                    w.configure(command=compute)
+            lbx.bind("<<ListboxSelect>>", compute)
+            compute()
+
+        # -- math ---------------------------------------------------------------
+        def _refresh_names(self, select=None):
+            names = plottable_names(self.data)
+            old = {self.lb.get(i) for i in self.lb.curselection()}
+            self.lb.delete(0, "end")
+            for n in names:
+                self.lb.insert("end", n)
+            want = {select} if select else old
+            for i, n in enumerate(names):
+                if n in want:
+                    self.lb.selection_set(i)
+            if not self.lb.curselection() and names:
+                self.lb.selection_set(0)
+            self.time_mode = None
+            self._apply_mode()
+            self._auto_panels()
+            self.replot()
+
+        def remove_selected_math(self):
+            if not self.data:
+                return
+            gone = [self.lb.get(i) for i in self.lb.curselection() if self.lb.get(i) in self.data.custom]
+            if not gone:
+                messagebox.showinfo("Remove math", "Select one of the variables created with Math... first.")
+                return
+            for n in gone:
+                remove_math(self.data, n)
+            self.math_defs = [d for d in self.math_defs if d[0] not in gone]
+            for d in list(self.term_defs):                  # removing one variable of a port-load set removes the set
+                if any(n in gone for n in d[4]):
+                    for n in d[4]:
+                        remove_math(self.data, n)
+                    self.term_defs.remove(d)
+            self._refresh_names()
+
+        def open_loads(self):
+            """Connect a real load (R, L, C, series / parallel) to any port, after the simulation."""
+            if not self.data:
+                messagebox.showinfo("Port loads", "Open a results file first.")
+                return
+            ports = s_ports(self.data)
+            if not ports:
+                messagebox.showinfo("Port loads", "This file has no S-parameters named S11, S21, ...")
+                return
+            n = max(max(i, j) for i, j in ports)
+            refs, src = reference_from_touchstone(self.path or "", n)
+            dlg = tk.Toplevel(self.root)
+            dlg.title("Port loads - terminate ports with R, L, C")
+            dlg.transient(self.root)
+            ttk.Label(dlg, text=("Leave 'Load' empty to keep a port as a port. A port with a load disappears from the "
+                                 "result; the other ports are calculated with that load connected.\n"
+                                 "'Z ref' is the impedance the simulation used for that port"
+                                 + (f" (read from {src})." if src else " (not found next to the file: check it!).")),
+                      justify="left", wraplength=640).pack(anchor="w", padx=8, pady=(8, 4))
+            tb = ttk.Frame(dlg)
+            tb.pack(fill="x", padx=8)
+            for c, t in enumerate(("Port", "Z ref [ohm]", "Load  (e.g.  C=20f   L=1n   R=100   C=20f,R=2   par,R=1k,C=20f   open   short)")):
+                ttk.Label(tb, text=t).grid(row=0, column=c, sticky="w", padx=3)
+            zv, lv = [], []
+            for k in range(n):
+                ttk.Label(tb, text=f"{k + 1}").grid(row=k + 1, column=0, padx=3)
+                z = tk.StringVar(value=f"{refs[k]:g}")
+                l = tk.StringVar()
+                ttk.Entry(tb, textvariable=z, width=10).grid(row=k + 1, column=1, padx=3, pady=1)
+                ttk.Entry(tb, textvariable=l, width=46).grid(row=k + 1, column=2, padx=3, pady=1, sticky="we")
+                zv.append(z)
+                lv.append(l)
+            ro = ttk.Frame(dlg)
+            ro.pack(fill="x", padx=8, pady=(8, 0))
+            tag_v, zn_v, err_v = tk.StringVar(value="T"), tk.StringVar(), tk.StringVar()
+            sp_v, zs_v = tk.StringVar(), tk.StringVar(value="0")
+            ttk.Label(ro, text="Name prefix:").pack(side="left")
+            ttk.Entry(ro, textvariable=tag_v, width=8).pack(side="left", padx=(4, 14))
+            ttk.Label(ro, text="Renormalise the remaining ports to [ohm] (empty = keep):").pack(side="left")
+            ttk.Entry(ro, textvariable=zn_v, width=8).pack(side="left", padx=4)
+            ac = ttk.Frame(dlg)
+            ac.pack(fill="x", padx=8, pady=(6, 0))
+            ttk.Label(ac, text="AC source (1 V) at port:").pack(side="left")
+            ttk.Entry(ac, textvariable=sp_v, width=4).pack(side="left", padx=(4, 12))
+            ttk.Label(ac, text="source impedance [ohm] (0 = ideal source):").pack(side="left")
+            ttk.Entry(ac, textvariable=zs_v, width=8).pack(side="left", padx=4)
+            ttk.Label(dlg, text=("With a source: PREFIX_Vk = voltage at port k divided by the source voltage (across the load "
+                                 "of a loaded port), PREFIX_Iin = source current, PREFIX_Zsrc = impedance seen by the source "
+                                 "(its own port has no load; unloaded ports are metered with their Z ref)."),
+                      foreground="gray", wraplength=640, justify="left").pack(anchor="w", padx=8, pady=(4, 0))
+            ttk.Label(dlg, text=("New variables: PREFIX_Sij (original port numbers) and PREFIX_Zinj. "
+                                 "S is a power-wave S-parameter, so |S| <= 1 for a passive network."),
+                      foreground="gray", wraplength=640, justify="left").pack(anchor="w", padx=8, pady=(6, 0))
+            ttk.Label(dlg, textvariable=err_v, foreground="#c00000", wraplength=640, justify="left").pack(anchor="w", padx=8)
+
+            def do_apply(close=False):
+                try:
+                    zr = [float(v.get().replace(",", ".")) for v in zv]
+                    if any(z <= 0 for z in zr):
+                        raise ValueError("Z ref must be positive")
+                    ld = {k: v.get().strip() for k, v in enumerate(lv) if v.get().strip()}
+                    zn = float(zn_v.get().replace(",", ".")) if zn_v.get().strip() else None
+                    tg = tag_v.get().strip() or "T"
+                    for d in [d for d in self.term_defs if d[0] == tg]:       # same prefix: replace
+                        for nm in d[4]:
+                            remove_math(self.data, nm)
+                        self.term_defs.remove(d)
+                    sc = None
+                    if sp_v.get().strip():
+                        sc = (int(float(sp_v.get().replace(",", "."))) - 1, float(zs_v.get().replace(",", ".") or 0))
+                    names = add_terminated(self.data, tg, zr, ld, zn, sc)
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                self.term_defs.append((tg, zr, ld, zn, names, sc))
+                err_v.set("")
+                self._refresh_names(select=names[0])
+                if close:
+                    dlg.destroy()
+
+            bt = ttk.Frame(dlg)
+            bt.pack(fill="x", padx=8, pady=8)
+            ttk.Button(bt, text="Apply", command=do_apply).pack(side="left")
+            ttk.Button(bt, text="Apply and close", command=lambda: do_apply(True)).pack(side="left", padx=6)
+            ttk.Button(bt, text="Close", command=dlg.destroy).pack(side="right")
+
+        def open_math(self):
+            if not self.data:
+                messagebox.showinfo("Math", "Open a results file first.")
+                return
+            dlg = tk.Toplevel(self.root)
+            dlg.title("Math on results")
+            dlg.geometry("760x520")
+            dlg.transient(self.root)
+            n = 1
+            while f"M{n}" in self.data.deps:
+                n += 1
+            name_v, expr_v, side_v, err_v = tk.StringVar(value=f"M{n}"), tk.StringVar(), tk.StringVar(value="Auto"), tk.StringVar()
+
+            r1 = ttk.Frame(dlg)
+            r1.pack(fill="x", padx=8, pady=(8, 2))
+            ttk.Label(r1, text="New variable name:").pack(side="left")
+            ttk.Entry(r1, textvariable=name_v, width=16).pack(side="left", padx=(4, 14))
+            ttk.Label(r1, text="Y axis:").pack(side="left")
+            ttk.Combobox(r1, textvariable=side_v, values=["Auto", "Left axis (voltage)", "Right axis (current)"],
+                         state="readonly", width=20).pack(side="left", padx=4)
+            ttk.Label(dlg, text="Expression  (double-click a variable to insert it):").pack(anchor="w", padx=8, pady=(6, 0))
+            ent = ttk.Entry(dlg, textvariable=expr_v, font=("TkFixedFont", 11))
+            ent.pack(fill="x", padx=8, pady=2)
+            mid = ttk.Frame(dlg)
+            mid.pack(fill="both", expand=True, padx=8, pady=4)
+            lf = ttk.Frame(mid)
+            lf.pack(side="left", fill="y")
+            sb = ttk.Scrollbar(lf, orient="vertical")
+            vl = tk.Listbox(lf, width=30, height=12, exportselection=False, yscrollcommand=sb.set)
+            sb.config(command=vl.yview)
+            vl.pack(side="left", fill="y")
+            sb.pack(side="left", fill="y")
+            for nm in plottable_names(self.data):
+                vl.insert("end", nm)
+
+            def insert(text):
+                ent.insert(ent.index(tk.INSERT), text)
+                ent.focus_set()
+
+            vl.bind("<Double-Button-1>", lambda e: vl.curselection() and insert(vl.get(vl.curselection()[0])))
+            rf = ttk.Frame(mid)
+            rf.pack(side="left", fill="both", expand=True, padx=(10, 0))
+            ttk.Label(rf, text="Operators").pack(anchor="w")
+            ob = ttk.Frame(rf)
+            ob.pack(anchor="w")
+            for t in ("+", "-", "*", "/", "^", "(", ")"):
+                ttk.Button(ob, text=t, width=3, command=lambda t=t: insert(t)).pack(side="left", padx=1)
+            ttk.Label(rf, text="Functions").pack(anchor="w", pady=(8, 0))
+            fb = ttk.Frame(rf)
+            fb.pack(anchor="w")
+            for i, f in enumerate(MATH_FUNC_NAMES):
+                ttk.Button(fb, text=f, width=7, command=lambda f=f: insert(f + "(")).grid(row=i // 5, column=i % 5, padx=1, pady=1)
+            help_txt = ("Examples:   V(ot)-V(oi)    V(ot)/V(oi)    V(ot)*2.5    I(R1)*1k    V(ot)*I(C1)\n"
+                        "db(V(ot)/V(oi))    phase(V(ot))    mean(V(ot))    rms(V(ot))    integ(I(C1))/1u\n"
+                        "deriv(V(ot))    gd(V(ot))    smooth(V(ot),9)    abs(V(ot))^2/50\n"
+                        "Numbers accept SI suffixes: 1k  2.2meg  10u  4.7n  (m = milli, meg = mega).\n"
+                        "Constants: pi  e  j  x (the X axis)  omega (=2*pi*x).   Works on every .step run.")
+            ttk.Label(rf, text=help_txt, foreground="gray", justify="left").pack(anchor="w", pady=(10, 0))
+            ttk.Label(dlg, textvariable=err_v, foreground="#c00000", wraplength=720, justify="left").pack(anchor="w", padx=8)
+
+            def do_add(close=False):
+                try:
+                    nm = add_math(self.data, name_v.get(), expr_v.get(), side_v.get())
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                self.math_defs = [d for d in self.math_defs if d[0] != nm] + [(nm, expr_v.get(), side_v.get())]
+                err_v.set("")
+                self._refresh_names(select=nm)
+                vl.delete(0, "end")
+                for x in plottable_names(self.data):
+                    vl.insert("end", x)
+                k = 1
+                while f"M{k}" in self.data.deps:
+                    k += 1
+                name_v.set(f"M{k}")
+                if close:
+                    dlg.destroy()
+
+            bt = ttk.Frame(dlg)
+            bt.pack(fill="x", padx=8, pady=8)
+            ttk.Button(bt, text="Add variable", command=do_add).pack(side="left")
+            ttk.Button(bt, text="Add and close", command=lambda: do_add(True)).pack(side="left", padx=6)
+            ttk.Button(bt, text="Close", command=dlg.destroy).pack(side="right")
+            ent.bind("<Return>", lambda e: do_add())
+            ent.focus_set()
+
+        # -- drawing ------------------------------------------------------------
+        def get_z0(self):
+            try:
+                z = float(self.z0var.get().replace(",", "."))
+                return z if z > 0 else 50.0
+            except ValueError:
+                return 50.0
+
+        def smith_kind(self):
+            return {0: "A", 1: "G", 2: "Z", 3: "Y"}.get(SMITH_KINDS.index(self.skind.get()), "A")
+
+        def selected_panels(self):
+            return [k for k, _ in PANEL_CHOICES if self.panel_vars[k].get()] or ["Auto"]
+
+        def _auto_panels(self):
+            """Complex selection -> dB + Phase;  real selection (e.g. voltage vs time) -> Real.
+            Only changes the check boxes when the kind of data changes, so manual choices stay."""
+            if not self.data:
+                return
+            sel = [self.lb.get(i) for i in self.lb.curselection()]
+            kind = "complex" if any(np.iscomplexobj(self.data.deps[n][1]) for n in sel) else "real"
+            if kind == self.last_kind:
+                return
+            self.last_kind = kind
+            want = ("dB", "Phase [deg]") if kind == "complex" else ("Real",)
+            for k, v in self.panel_vars.items():
+                v.set(k in want)
+
+        def on_select(self):
+            self._apply_mode()
+            self._auto_panels()
+            self.replot()
+
+        def select_all(self):
+            self.lb.selection_set(0, "end")
+            self.on_select()
+
+        def select_none(self):
+            self.lb.selection_clear(0, "end")
+            self.on_select()
+
+        def _apply_mode(self):
+            """Switch the menus between AC (frequency) and TRAN (time-domain) according to the selection."""
+            sel = [self.lb.get(i) for i in self.lb.curselection()]
+            if not sel or not self.data:
+                return
+            tm = all(self.data.deps[n][0][0].lower() == "time" for n in sel)
+            if tm == self.time_mode:
+                return
+            self.time_mode = tm
+            self._reset_cursors()
+            if tm:
+                self.ac_opts.pack_forget()
+                self.ac_bar.pack_forget()
+                self.tr_bar.pack(side="left")
+                self.nb.select(self.f_xy)
+                self.nb.tab(self.f_sm, state="hidden")
+            else:
+                self.tr_bar.pack_forget()
+                self.ac_bar.pack(side="left")
+                self.ac_opts.pack(side="left", before=self.grid_cb)
+                self.nb.tab(self.f_sm, state="normal")
+            self._place_meas()
+
+        def _place_meas(self):
+            if self.time_mode and self.show_meas.get():
+                self.meas_frame.pack(side="bottom", fill="x", padx=6, pady=(0, 2), before=self.body)
+                self.update_measure()
+            else:
+                self.meas_frame.pack_forget()
+
+        def _on_xlim(self, ax):
+            self.update_measure()
+
+        def update_measure(self):
+            if not (self.time_mode and self.show_meas.get()):
+                return
+            pl = self.xy.plotter
+            x0, x1 = pl.ax.get_xlim()
+            fmt = EngFormatter(places=4, sep="")
+            self.meas.delete(*self.meas.get_children())
+            for label, x, y, _ in pl.curves:
+                m = measure(x, y, x0, x1)
+                if m is not None:
+                    self.meas.insert("", "end", values=(label,) + tuple(fmt(m[k]) for k in ("min", "max", "pkpk", "mean", "rms")))
+            self.meas.configure(height=max(1, min(len(pl.curves), 6)))
+
+        def show_op(self, path, rows):
+            dlg = tk.Toplevel(self.root)
+            dlg.title("Operating point - " + os.path.basename(path))
+            dlg.geometry("420x320")
+            dlg.transient(self.root)
+            ttk.Label(dlg, text="This file holds a single operating point (nothing to plot):").pack(anchor="w", padx=8, pady=6)
+            tv = ttk.Treeview(dlg, columns=("n", "v", "t"), show="headings", height=10)
+            for c, h, w in (("n", "Variable", 140), ("v", "Value", 140), ("t", "Type", 100)):
+                tv.heading(c, text=h)
+                tv.column(c, width=w, anchor="w" if c != "v" else "e")
+            for nm, v, t in rows:
+                unit = "A" if "current" in t else "V" if t == "voltage" else ""
+                tv.insert("", "end", values=(nm, EngFormatter(unit=unit, places=5, sep="")(v), t))
+            tv.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+            ttk.Button(dlg, text="Close", command=dlg.destroy).pack(pady=(0, 8))
+
+        def _reset_cursors(self):
+            self.xy.plotter.cursors = [None, None]
+            self.cur_on.set(False)
+            self.cur_frame.pack_forget()
+
+        def toggle_cursors(self):
+            pl = self.xy.plotter
+            if self.cur_on.get():
+                if pl.cursors == [None, None]:
+                    pl.default_cursors()
+            else:
+                pl.clear_cursors()
+            self.xy.canvas.draw_idle()
+            self.show_cursors(pl)
+
+        def show_cursors(self, pl):
+            """Cursor table: X of A and B, and the Y value of every curve at A, B and the difference."""
+            head, rows = pl.cursor_table()
+            if not head:
+                self.cur_on.set(False)
+                self.cur_frame.pack_forget()
+                return
+            self.cur_on.set(True)
+            if not self.cur_frame.winfo_ismapped():
+                self.cur_frame.pack(side="bottom", fill="x", padx=6, pady=(0, 2), before=self.body)
+            self.cur_head.set(head)
+            sel = self.cur_tab.selection()
+            self.cur_tab.delete(*self.cur_tab.get_children())
+            for i, r in rows:
+                self.cur_tab.insert("", "end", iid=str(i), values=r)
+            if sel and self.cur_tab.exists(sel[0]):
+                self.cur_tab.selection_set(sel[0])
+            self.cur_tab.configure(height=max(1, min(len(rows), 6)))
+
+        def jump(self, kind):
+            pl = self.xy.plotter
+            kids = self.cur_tab.get_children()
+            sel = self.cur_tab.selection()
+            iid = sel[0] if sel else (kids[0] if kids else None)
+            if iid is None:
+                return
+            x = pl.find_extreme(int(iid), kind)
+            if x is None:
+                return
+            pl.set_cursor(0 if self.jump_c.get() == "A" else 1, x)
+            self.xy.canvas.draw_idle()
+            self.show_cursors(pl)
+
+        def show_delta(self, plotter):
+            t = plotter.delta_text()
+            base = self.HINT_T if self.time_mode else self.HINT
+            self.status.set((t + "      |      " if t else "") + base)
+
+        def replot(self):
+            if not self.data:
+                return
+            names = [self.lb.get(i) for i in self.lb.curselection()]
+            self.xy.plotter.density = self.data.density
+            self.xy.plotter.legend_mode = self.legend_v.get()
+            self.smith.plotter.legend_mode = self.legend_v.get()
+            if self.time_mode:
+                self.xy.plotter.plot_time(self.data, names, self.layout.get(), self.grid.get(), self.split.get())
+                self.xy.plotter.ax.callbacks.connect("xlim_changed", self._on_xlim)
+                self.xy.plotter.draw_cursors()
+                self.show_cursors(self.xy.plotter)
+                self.xy.refresh()
+                self.update_measure()
+                self.status.set(self.HINT_T)
+                return
+            self.xy.plotter.plot(self.data, names, self.selected_panels(), self.logx.get(),
+                                 self.logy.get(), self.grid.get(), self.unwrap.get(), self.split.get(),
+                                 self.by_family.get())
+            skipped = self.smith.plotter.plot(self.data, names, self.smith_kind(),
+                                              self.get_z0(), self.grid.get(), self.sgrid.get(),
+                                              self.smith_sep.get())
+            self.xy.plotter.draw_cursors()
+            self.show_cursors(self.xy.plotter)
+            self.xy.refresh()
+            self.smith.refresh()
+            note = f"  |  Smith skips real-valued: {', '.join(skipped)}" if skipped else ""
+            self.status.set(self.HINT + note)
+
+        def clear_markers(self):
+            self.xy.clear_markers()
+            self.smith.clear_markers()
+            self.show_delta(self.xy.plotter)
+
+    root = tk.Tk()
+    if sys.platform == "win32":            # own taskbar identity (not grouped under python.exe)
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("raviv.rf_viewer")
+        except Exception:
+            pass
+    try:                                   # window / taskbar icon, embedded in this file
+        root.iconphoto(True, tk.PhotoImage(data=ICON_PNG_B64))
+    except Exception:
+        pass
+    ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rf_viewer.ico")
+    if sys.platform == "win32" and os.path.isfile(ico):
+        try:
+            root.iconbitmap(ico)
+        except Exception:
+            pass
+    app = App(root)
+    root.app = app
+    if path:
+        app.load(path)
+    else:
+        root.after(200, app.open_file)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    if arg and not os.path.isfile(arg):
+        print(f"File not found: {arg}")
+        sys.exit(1)
+    run_gui(arg)
