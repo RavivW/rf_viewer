@@ -23,6 +23,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Math window (expressions on results, e.g. `db(V(ot)/V(oi))`, `integ(I(C1))`)
 - FFT of TRAN data with windows and THD
 - Port loads (R, L, C) on S-parameter files, separate S / Y / Z graphs
+- Save selected variables (including Math results) as CSV: "Save selected as CSV..." under the variable list
 - Live files: Reload, or "Auto reload" while the simulator is writing
 - Wheel zoom: Ctrl = X only, Shift = Y only, or the "Wheel zoom" selector
 

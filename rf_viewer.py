@@ -69,7 +69,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-09 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-09 b"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -1095,6 +1095,45 @@ def load_any(path, x_unit="Auto"):
 
 
 # --------------------------------------------------------------------------- series / math
+def export_csv(path, series, xname="x", source=""):
+    """Write curves to a CSV file.  series: [(label, x, y), ...] (y may be complex).
+    All curves on the same X values -> one X column, then one column per curve.
+    Different X values (e.g. .step runs with their own time points) -> every curve gets its own X column;
+    shorter columns are left empty at the end.  Complex values are written as Re(label) / Im(label), the
+    pair notation that this program reads back.  Values are in base units (Hz, s, V, A), full precision."""
+    import csv
+    series = [(lb, np.asarray(x, dtype=float), np.asarray(y)) for lb, x, y in series]
+    if not series:
+        raise ValueError("Nothing to save: select variables first")
+    common = all(len(x) == len(series[0][1]) and np.array_equal(x, series[0][1]) for _, x, _ in series)
+    cols = []                                   # (header, [text, ...])
+    num = lambda v: repr(float(v))
+
+    def add_y(label, y):
+        if np.iscomplexobj(y):
+            cols.append((f"Re({label})", [num(v) for v in np.real(y)]))
+            cols.append((f"Im({label})", [num(v) for v in np.imag(y)]))
+        else:
+            cols.append((label, [num(v) for v in y]))
+
+    if common:
+        cols.append((xname, [num(v) for v in series[0][1]]))
+        for lb, _, y in series:
+            add_y(lb, y)
+    else:
+        for lb, x, y in series:
+            cols.append((f"{lb} | {xname}", [num(v) for v in x]))
+            add_y(lb, y)
+    n = max(len(c[1]) for c in cols)
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        f.write(f"# saved by rf_viewer {VERSION}" + (f" from {os.path.basename(source)}" if source else "") + "\n")
+        w = csv.writer(f)
+        w.writerow([c[0] for c in cols])
+        for i in range(n):
+            w.writerow([c[1][i] if i < len(c[1]) else "" for c in cols])
+    return len(cols), n
+
+
 def build_series(data, name):
     """Return (xname, [(label, x, y), ...]). First listed independent variable is X;
     the other ones (parameter sweeps) become separate curves (best effort)."""
@@ -2391,6 +2430,9 @@ def run_gui(path=None):
             bf3 = ttk.Frame(left)
             bf3.pack(side="bottom", fill="x", pady=(3, 0))
             ttk.Button(bf3, text="Port loads (R, L, C)...", command=self.open_loads).pack(side="left", expand=True, fill="x")
+            bf4 = ttk.Frame(left)
+            bf4.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf4, text="Save selected as CSV...", command=self.save_csv).pack(side="left", expand=True, fill="x")
             lf = ttk.Frame(left)
             lf.pack(fill="y", expand=True)
             sb = ttk.Scrollbar(lf, orient="vertical")
@@ -2708,6 +2750,35 @@ def run_gui(path=None):
                         remove_math(self.data, n)
                     self.term_defs.remove(d)
             self._refresh_names()
+
+        def save_csv(self):
+            """Save the selected variables (including Math and Port-load variables) as a CSV file."""
+            if not self.data:
+                messagebox.showinfo("Save CSV", "Open a results file first.")
+                return
+            names = [self.lb.get(i) for i in self.lb.curselection()]
+            if not names:
+                messagebox.showinfo("Save CSV", "Select the variables to save in the list first\n"
+                                    "(Select all saves everything).")
+                return
+            stem = os.path.splitext(os.path.basename(self.path or "results"))[0]
+            p = filedialog.asksaveasfilename(
+                title="Save selected variables as CSV", defaultextension=".csv",
+                initialdir=os.path.dirname(self.path) if self.path else os.getcwd(),
+                initialfile=f"{stem}_selected.csv", filetypes=[("CSV file", "*.csv"), ("All files", "*.*")])
+            if not p:
+                return
+            try:
+                series, xname = [], None
+                for nm in names:
+                    xn, curves = build_series(self.data, nm)
+                    xname = xname or xn
+                    series += curves
+                ncol, nrow = export_csv(p, series, xname or "x", self.path or "")
+            except Exception as e:
+                messagebox.showerror("Save CSV", f"{p}\n\n{e}")
+                return
+            self.status.set(f"Saved {len(series)} curves ({ncol} columns, {nrow} rows) to {p}")
 
         def open_loads(self):
             """Connect a real load (R, L, C, series / parallel) to any port, after the simulation."""
