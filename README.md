@@ -1,0 +1,40 @@
+# rf_viewer
+
+Results viewer for circuit and RF simulations: XY graphs and a Smith chart, in one Python file (tkinter + matplotlib).
+
+## Reads
+- QSPICE `.qraw` (AC, TRAN, NOISE, `.step`)
+- LTspice `.raw` (AC, TRAN, NOISE, `.op`, `.step`; step values are taken from the `.log` next to it)
+- Qucs-S `.dat`, ngspice `.dat.ngspice`
+- CSV / text, e.g. openEMS results
+
+## Install and run
+```
+pip install matplotlib numpy
+python rf_viewer.py              (file-open dialog)
+python rf_viewer.py file.raw     (open a file directly)
+```
+tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the script for the window icon.
+
+## Main features
+- Cursors A/B with the values of all curves and the delta; jump to min / max
+- Noise: integral between the cursors, cumulative rms curve (QSPICE)
+- Separate Y axes for voltage and current; engineering tick labels (m, u, n, k, M, G)
+- Math window (expressions on results, e.g. `db(V(ot)/V(oi))`, `integ(I(C1))`)
+- FFT of TRAN data with windows and THD
+- Port loads (R, L, C) on S-parameter files, separate S / Y / Z graphs
+- Live files: Reload, or "Auto reload" while the simulator is writing
+- Wheel zoom: Ctrl = X only, Shift = Y only, or the "Wheel zoom" selector
+
+## Files
+- `rf_viewer.py` – the viewer (the `VERSION` line at the top is shown in the window title)
+- `s3p_to_s2p.py` – converts a 3-port Touchstone file to 2-port
+- `rf_viewer.ico` – icon
+
+## Working with this repository
+Raise `VERSION` in `rf_viewer.py` on every change, then:
+```
+git add .
+git commit -m "what changed"
+git push
+```

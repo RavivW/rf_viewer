@@ -69,6 +69,8 @@ import os
 import re
 import sys
 
+VERSION = "2026-12-09 a"      # raise on every change; shown in the window title
+
 import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.ticker import EngFormatter, LogFormatter, LogLocator, Locator
@@ -2228,7 +2230,7 @@ def run_gui(path=None):
             self.path, self.data = None, None
             self.math_defs = []            # (name, expression, axis side) of the Math variables
             self.term_defs = []            # (tag, z_ref, loads, z_new, names) of "Port loads..."
-            root.title("RF results viewer")
+            root.title(f"RF results viewer {VERSION}")
             root.geometry("1250x760")
 
             top = ttk.Frame(root)
@@ -2498,7 +2500,7 @@ def run_gui(path=None):
             for i in keep:
                 self.lb.selection_set(i)
             self.logx.set("freq" in data.deps[names[0]][0][0].lower())
-            self.root.title(f"RF results viewer - {os.path.basename(p)}")
+            self.root.title(f"RF results viewer {VERSION} - {os.path.basename(p)}")
             self._sig = self._file_sig()
             self._apply_mode()
             self._auto_panels()
