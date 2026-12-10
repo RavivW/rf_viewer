@@ -34,8 +34,9 @@ Variable list: names you gave (V(out), I(R1) ...) first in ABC order, automatic 
     "Filter" box above the list shows only names that contain all typed words (Select all / Clear act on the shown names).
     Nothing is selected when a file is opened; Reload keeps the selection.
 Cursors "Go to": moves the cursor chosen in "Jump cursor" to special points of the curve selected in the table (visible
-    window): Max, Min, -3 dB from max / from the first value (dB graphs: 3.01 dB lower; linear amplitude: 0.707 of it;
-    noise V^2/Hz: half), Peaks, Valleys, a typed Level, Zero crossing, and "Rise 10-90 %" (sets A and B on the edge and
+    window): Max, Min, "Drop from max / start / other cursor" (3 dB by default, or the dB typed in "Level / dB"; for
+    -3 dB from a value read at the other cursor, place that cursor first), Peaks, Valleys (minimum height in "Level / dB",
+    default 0.1 % of the visible span), a typed Level, Zero crossing, and "Rise 10-90 %" (sets A and B on the edge and
     shows the rise time).  The ◄ / ► buttons step to the previous / next point.
 Live files: a file the simulator is still writing is read with retries, unwritten zero records are cut off, and
     "Auto reload" re-reads the file whenever it changes.
@@ -76,7 +77,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-10 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-10 b"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -1320,8 +1321,9 @@ def band_integral(x, y, x0, x1):
     return float(np.sum((ys[1:] + ys[:-1]) / 2 * np.diff(xs)))
 
 
-GO_KINDS = ["Max", "Min", "-3 dB from max", "-3 dB from start", "Peaks", "Valleys",
+GO_KINDS = ["Max", "Min", "Drop from max", "Drop from start", "Drop from other cursor", "Peaks", "Valleys",
             "Level crossing", "Zero crossing", "Rise 10-90 %"]
+GO_DROP = ("Drop from max", "Drop from start", "Drop from other cursor")
 
 
 def _crossings(x, y, level):
@@ -1360,13 +1362,22 @@ def _local_extrema(y, kind, prom):
     return keep
 
 
-def special_points(x, y, kind, xlo, xhi, level=None, db=False, power=False):
+def special_points(x, y, kind, xlo, xhi, level=None, db=False, power=False, ref_x=None):
     """Interesting X positions of a curve inside [xlo, xhi].  -> (list of x, text).
-    kind: Max, Min, '-3 dB from max', '-3 dB from start' (the reference is the maximum / the first visible value;
-    in dB graphs 3.01 dB lower, otherwise 1/sqrt(2) of it, or 1/2 for power quantities such as V^2/Hz),
-    Peaks, Valleys, 'Level crossing' (needs level), 'Zero crossing', 'Rise 10-90 %' (A and B of a rising edge)."""
+    kind: Max, Min;
+      'Drop from max' / 'Drop from start' / 'Drop from other cursor': where the curve is 'level' dB (default 3)
+        below the maximum / the first visible value / the value at ref_x.  dB graphs: that many dB lower;
+        linear amplitude: 10^(-dB/20) of it; power quantities (V^2/Hz): 10^(-dB/10);
+      Peaks, Valleys (level = minimum prominence in y units, default 0.1 % of the visible span);
+      'Level crossing' (level = y value), 'Zero crossing';
+      'Rise 10-90 %': A and B of a rising (or falling) edge."""
     x, y = np.asarray(x, dtype=float), np.real(np.asarray(y, dtype=float))
-    m = np.isfinite(x) & np.isfinite(y) & (x >= min(xlo, xhi)) & (x <= max(xlo, xhi))
+    ok = np.isfinite(x) & np.isfinite(y)
+    yref = None
+    if ref_x is not None and ok.sum() > 1:                 # value at the other cursor (from the whole curve)
+        oo = np.argsort(x[ok], kind="stable")
+        yref = float(np.interp(ref_x, x[ok][oo], y[ok][oo]))
+    m = ok & (x >= min(xlo, xhi)) & (x <= max(xlo, xhi))
     x, y = x[m], y[m]
     if len(x) < 2:
         return [], "too few points in the visible window"
@@ -1377,21 +1388,31 @@ def special_points(x, y, kind, xlo, xhi, level=None, db=False, power=False):
         return [float(x[int(np.argmax(y))])], f"maximum, y = {hi:.6g}"
     if kind == "Min":
         return [float(x[int(np.argmin(y))])], f"minimum, y = {lo:.6g}"
-    if kind in ("-3 dB from max", "-3 dB from start"):
-        ref = hi if kind.endswith("max") else float(y[0])
+    if kind in GO_DROP:
+        drop = 3.0 if level is None else abs(float(level))
+        if kind.endswith("max"):
+            ref, what = hi, "the maximum"
+        elif kind.endswith("start"):
+            ref, what = float(y[0]), "the first visible value"
+        else:
+            if yref is None:
+                return [], "place the other cursor first (it gives the reference value)"
+            ref, what = yref, "the value at the other cursor"
         if db:
-            lev, txt = ref - 3.0103, f"{ref - 3.0103:.5g} dB (reference {ref:.5g} dB)"
+            lev, txt = ref - drop, f"{ref - drop:.5g} dB ({drop:g} dB below {what}, {ref:.5g} dB)"
         elif ref <= 0:
             return [], "the reference value is not positive"
         else:
-            lev = ref * (0.5 if power else 1 / np.sqrt(2))
-            txt = f"{lev:.5g} (reference {ref:.5g}, {'power' if power else 'amplitude'})"
+            lev = ref * 10 ** (-drop / (10 if power else 20))
+            txt = f"{lev:.5g} ({drop:g} dB below {what}, {ref:.5g}; {'power' if power else 'amplitude'})"
         xs = _crossings(x, y, lev)
-        return xs, "-3 dB level = " + txt if xs else "the curve never reaches the -3 dB level in the visible window"
+        return xs, (f"level = {txt}" if xs else f"the curve never reaches {txt} in the visible window")
     if kind in ("Peaks", "Valleys"):
         k = "max" if kind == "Peaks" else "min"
-        idx = _local_extrema(y, k, 0.02 * (hi - lo))
-        return [float(x[i]) for i in idx], f"{len(idx)} {kind.lower()} (at least 2 % of the visible span)"
+        prom = 0.001 * (hi - lo) if level is None else abs(float(level))
+        idx = _local_extrema(y, k, prom) if hi > lo else []
+        return [float(x[i]) for i in idx], (f"{len(idx)} {kind.lower()} (prominence at least {prom:.4g}); "
+                                            "type a smaller / larger value in Level to find more / fewer")
     if kind in ("Level crossing", "Zero crossing"):
         lev = 0.0 if kind == "Zero crossing" else level
         if lev is None:
@@ -1824,14 +1845,14 @@ class Plotter:
         xs, ys = x[m], y[m]
         return float(xs[int(np.argmin(ys) if kind == "min" else np.argmax(ys))])
 
-    def go_points(self, idx, kind, level=None):
+    def go_points(self, idx, kind, level=None, ref_x=None):
         """special_points() of curve number idx in the visible X window -> (list of x, text)."""
         if not (0 <= idx < len(self.curves)):
             return [], "no curve"
         label, x, y, ax = self.curves[idx]
         lo, hi = sorted(self.ax.get_xlim())
         return special_points(x, y, kind, lo, hi, level, db=self._suffix(ax) == " dB",
-                              power=is_density(label, self.density))
+                              power=is_density(label, self.density), ref_x=ref_x)
 
     def clear_cursors(self):
         self.cursors = [None, None]
@@ -2543,16 +2564,16 @@ def run_gui(path=None):
             gb = ttk.Frame(self.cur_frame)
             gb.pack(fill="x", pady=(0, 2))
             ttk.Label(gb, text="Go to:").pack(side="left")
-            self.go_kind = tk.StringVar(value=GO_KINDS[2])
+            self.go_kind = tk.StringVar(value="Drop from max")
             ttk.Combobox(gb, textvariable=self.go_kind, values=GO_KINDS, state="readonly",
-                         width=17).pack(side="left", padx=3)
-            ttk.Label(gb, text="Level:").pack(side="left", padx=(6, 0))
+                         width=22).pack(side="left", padx=3)
+            ttk.Label(gb, text="Level / dB:").pack(side="left", padx=(6, 0))
             self.go_level = tk.StringVar()
             ttk.Entry(gb, textvariable=self.go_level, width=9).pack(side="left", padx=3)
             ttk.Button(gb, text="◄", width=3, command=lambda: self.go(-1)).pack(side="left", padx=2)
             ttk.Button(gb, text="►", width=3, command=lambda: self.go(+1)).pack(side="left", padx=2)
-            ttk.Label(gb, text="moves the cursor chosen above to the previous / next point on the selected curve "
-                               "(dB graphs: the level is in dB)", foreground="gray").pack(side="left", padx=6)
+            ttk.Label(gb, text="Level / dB: the drop in dB for the 'Drop' functions (empty = 3), the value for 'Level "
+                               "crossing', the minimum height for Peaks / Valleys", foreground="gray").pack(side="left", padx=6)
             ccols = ("curve", "a", "b", "d", "i")
             cheads = {"curve": "Curve", "a": "Y at A", "b": "Y at B", "d": "Δ (B - A)",
                       "i": "Noise A→B (rms)"}
@@ -3280,14 +3301,18 @@ def run_gui(path=None):
             iid = sel[0] if sel else (kids[0] if kids else None)
             if iid is None:
                 return
-            kind, level = self.go_kind.get(), None
-            if kind == "Level crossing":
+            kind, level, ref_x = self.go_kind.get(), None, None
+            c = 0 if self.jump_c.get() == "A" else 1
+            txt = self.go_level.get().strip()
+            if kind == "Level crossing" or (txt and kind in GO_DROP + ("Peaks", "Valleys")):
                 try:
-                    level = parse_level(self.go_level.get())
+                    level = parse_level(txt)
                 except ValueError as e:
                     self.status.set(str(e))
                     return
-            xs, note = pl.go_points(int(iid), kind, level)
+            if kind == "Drop from other cursor":
+                ref_x = pl.cursors[1 - c]
+            xs, note = pl.go_points(int(iid), kind, level, ref_x)
             if not xs:
                 self.status.set(f"{kind}: {note}")
                 return
@@ -3296,7 +3321,6 @@ def run_gui(path=None):
                 pl.draw_cursors()
                 msg = f"{note}:  Δx = {pl.xfmt(abs(xs[1] - xs[0]))}"
             else:
-                c = 0 if self.jump_c.get() == "A" else 1
                 x0 = pl.cursors[c]
                 eps = 1e-9 * max(abs(xs[-1] - xs[0]), abs(xs[0]), 1e-300)
                 if len(xs) == 1 or x0 is None:

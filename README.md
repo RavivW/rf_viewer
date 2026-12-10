@@ -17,7 +17,7 @@ python rf_viewer.py file.raw     (open a file directly)
 tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the script for the window icon.
 
 ## Main features
-- Cursors A/B with the values of all curves and the delta; "Go to" special points: max, min, -3 dB, peaks, level / zero crossing, rise time 10-90 %
+- Cursors A/B with the values of all curves and the delta; "Go to" special points: max, min, dB drop from max / start / the other cursor (-3 dB by default), peaks, valleys, level / zero crossing, rise time 10-90 %
 - Variable list sorted (named nodes first, automatic nodes after), with a filter box; nothing is selected on open
 - Noise: integral between the cursors, cumulative rms curve (QSPICE)
 - Separate Y axes for voltage and current; engineering tick labels (m, u, n, k, M, G)
