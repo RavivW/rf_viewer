@@ -30,6 +30,13 @@ Time-domain (TRAN) data: the menus switch automatically (no dB/phase/Smith optio
     visible time window and follows your zoom; click two points to read dt, 1/dt and dV.
 FFT (TRAN, button in the time-domain bar): spectrum of the selected curves over the visible time window, window
     functions, THD and harmonics (dBc); handles the simulator's non-uniform time steps.
+Variable list: names you gave (V(out), I(R1) ...) first in ABC order, automatic nodes (n001, 1, 2 ...) after them; the
+    "Filter" box above the list shows only names that contain all typed words (Select all / Clear act on the shown names).
+    Nothing is selected when a file is opened; Reload keeps the selection.
+Cursors "Go to": moves the cursor chosen in "Jump cursor" to special points of the curve selected in the table (visible
+    window): Max, Min, -3 dB from max / from the first value (dB graphs: 3.01 dB lower; linear amplitude: 0.707 of it;
+    noise V^2/Hz: half), Peaks, Valleys, a typed Level, Zero crossing, and "Rise 10-90 %" (sets A and B on the edge and
+    shows the rise time).  The ◄ / ► buttons step to the previous / next point.
 Live files: a file the simulator is still writing is read with retries, unwritten zero records are cut off, and
     "Auto reload" re-reads the file whenever it changes.
 Legend: "Outside right" (default) keeps the curve names beside the graphs, on every tab (XY, Smith, stacked TRAN,
@@ -69,7 +76,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-09 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-10 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -110,6 +117,24 @@ class QucsData:
         self.suggest = []    # names the file itself suggests to plot (QSPICE "Plot Suggestion")
         self.stepped = False
         self.curves = {}     # optional: name -> [(label, x, y), ...] (stepped files whose steps have their own X)
+
+
+_AUTO_NODE = re.compile(r"^_?(?:n|net|node)?_?\d+\w*$", re.IGNORECASE)
+
+
+def variable_sort_key(name):
+    """Order of the variable list: names the user gave (V(out), I(R1), V(vcc) ...) first, in ABC order;
+    then the automatic ones (V(n001), V(1), ...), also in ABC order with numbers sorted as numbers."""
+    m = re.match(r"^\s*\w+\(\s*([^,)]*)", name)
+    inner = (m.group(1) if m else name).strip()
+    auto = bool(_AUTO_NODE.match(inner))
+    return (1 if auto else 0, [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name.lower()) if t])
+
+
+def filter_names(names, text):
+    """Names that contain every word of the filter text (case-insensitive); empty text -> all."""
+    words = text.lower().split()
+    return [n for n in names if all(w in n.lower() for w in words)]
 
 
 def plottable_names(data):
@@ -344,6 +369,17 @@ def _si_num(txt):
     if not m:
         raise ValueError(f"cannot read the number '{txt}'")
     return float(m.group(1)) * (_LOAD_SI[m.group(2)] if m.group(2) else 1.0)
+
+
+def parse_level(text):
+    """'-3', '1m', '2.5k', '0,7', '10mV', '−6 dB' -> float (SPICE suffixes; m = milli, meg / M = mega)."""
+    t = text.strip().replace("\u2212", "-").replace(",", ".")
+    m = re.fullmatch(r"([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(meg|[fpnuµmkMGT])?\s*(?:dB|V|A|Hz|s|ohm|Ω)?", t)
+    if not m:
+        raise ValueError("Level: type a number, e.g. -3, 0.5, 10m, 2.5k")
+    mult = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "meg": 1e6,
+            "M": 1e6, "G": 1e9, "T": 1e12}.get(m.group(2), 1.0)
+    return float(m.group(1)) * mult
 
 
 def load_impedance(spec, f):
@@ -1284,6 +1320,101 @@ def band_integral(x, y, x0, x1):
     return float(np.sum((ys[1:] + ys[:-1]) / 2 * np.diff(xs)))
 
 
+GO_KINDS = ["Max", "Min", "-3 dB from max", "-3 dB from start", "Peaks", "Valleys",
+            "Level crossing", "Zero crossing", "Rise 10-90 %"]
+
+
+def _crossings(x, y, level):
+    """X positions where y(x) crosses 'level' (linear interpolation between samples), in X order."""
+    d = y - level
+    out = []
+    for i in np.flatnonzero(((d[:-1] < 0) & (d[1:] >= 0)) | ((d[:-1] > 0) & (d[1:] <= 0))):
+        out.append(float(x[i] if d[i + 1] == d[i] else x[i] + (level - y[i]) * (x[i + 1] - x[i]) / (y[i + 1] - y[i])))
+    return out
+
+
+def _local_extrema(y, kind, prom):
+    """Indices of local maxima (kind 'max') or minima ('min') that stand out by at least 'prom'
+    (prominence).  Uses scipy when it is installed, otherwise a numpy version that looks at most
+    3000 samples to each side."""
+    s = y if kind == "max" else -y
+    try:
+        from scipy.signal import find_peaks
+        return [int(i) for i in find_peaks(s, prominence=prom)[0]]
+    except ImportError:
+        pass
+    cand = np.flatnonzero((s[1:-1] > s[:-2]) & (s[1:-1] >= s[2:])) + 1
+    if len(cand) > 20000:                              # noise: keep the highest ones
+        cand = np.sort(cand[np.argsort(s[cand])[-20000:]])
+    keep, W = [], 3000
+    for i in cand:
+        v = s[i]
+        seg = s[max(0, i - W):i]                       # to the left, up to the next higher sample
+        up = np.flatnonzero(seg > v)
+        left = v - (seg[up[-1] + 1:].min() if up.size and up[-1] + 1 < len(seg) else seg.min() if not up.size and len(seg) else v)
+        seg = s[i + 1:i + 1 + W]                       # to the right
+        up = np.flatnonzero(seg > v)
+        right = v - (seg[:up[0]].min() if up.size and up[0] > 0 else seg.min() if not up.size and len(seg) else v)
+        if min(left, right) >= prom:
+            keep.append(int(i))
+    return keep
+
+
+def special_points(x, y, kind, xlo, xhi, level=None, db=False, power=False):
+    """Interesting X positions of a curve inside [xlo, xhi].  -> (list of x, text).
+    kind: Max, Min, '-3 dB from max', '-3 dB from start' (the reference is the maximum / the first visible value;
+    in dB graphs 3.01 dB lower, otherwise 1/sqrt(2) of it, or 1/2 for power quantities such as V^2/Hz),
+    Peaks, Valleys, 'Level crossing' (needs level), 'Zero crossing', 'Rise 10-90 %' (A and B of a rising edge)."""
+    x, y = np.asarray(x, dtype=float), np.real(np.asarray(y, dtype=float))
+    m = np.isfinite(x) & np.isfinite(y) & (x >= min(xlo, xhi)) & (x <= max(xlo, xhi))
+    x, y = x[m], y[m]
+    if len(x) < 2:
+        return [], "too few points in the visible window"
+    o = np.argsort(x, kind="stable")
+    x, y = x[o], y[o]
+    lo, hi = float(y.min()), float(y.max())
+    if kind == "Max":
+        return [float(x[int(np.argmax(y))])], f"maximum, y = {hi:.6g}"
+    if kind == "Min":
+        return [float(x[int(np.argmin(y))])], f"minimum, y = {lo:.6g}"
+    if kind in ("-3 dB from max", "-3 dB from start"):
+        ref = hi if kind.endswith("max") else float(y[0])
+        if db:
+            lev, txt = ref - 3.0103, f"{ref - 3.0103:.5g} dB (reference {ref:.5g} dB)"
+        elif ref <= 0:
+            return [], "the reference value is not positive"
+        else:
+            lev = ref * (0.5 if power else 1 / np.sqrt(2))
+            txt = f"{lev:.5g} (reference {ref:.5g}, {'power' if power else 'amplitude'})"
+        xs = _crossings(x, y, lev)
+        return xs, "-3 dB level = " + txt if xs else "the curve never reaches the -3 dB level in the visible window"
+    if kind in ("Peaks", "Valleys"):
+        k = "max" if kind == "Peaks" else "min"
+        idx = _local_extrema(y, k, 0.02 * (hi - lo))
+        return [float(x[i]) for i in idx], f"{len(idx)} {kind.lower()} (at least 2 % of the visible span)"
+    if kind in ("Level crossing", "Zero crossing"):
+        lev = 0.0 if kind == "Zero crossing" else level
+        if lev is None:
+            return [], "type a level first"
+        xs = _crossings(x, y, lev)
+        return xs, (f"crossings of {lev:.6g}" if xs else f"the curve never crosses {lev:.6g} in the visible window")
+    if kind == "Rise 10-90 %":
+        span = hi - lo
+        if span <= 0:
+            return [], "the curve is flat"
+        l10, l90 = lo + 0.1 * span, lo + 0.9 * span
+        up = [(a, b) for a in _crossings(x, y, l10) for b in _crossings(x, y, l90) if b > a]
+        if up:                                         # first rising edge: 10 % point, then the next 90 % point
+            a = up[0][0]
+            return [a, min(b for aa, b in up if aa == a)], "rising edge, 10 % and 90 % of the visible span"
+        dn = [(a, b) for a in _crossings(x, y, l90) for b in _crossings(x, y, l10) if b > a]
+        if dn:
+            a = dn[0][0]
+            return [a, min(b for aa, b in dn if aa == a)], "falling edge, 90 % and 10 % of the visible span"
+        return [], "no complete edge between 10 % and 90 % in the visible window"
+    return [], "unknown function"
+
+
 def x_unit_for(xname):
     low = (xname or "").lower()
     return "Hz" if "freq" in low else ("s" if low == "time" else "")
@@ -1507,7 +1638,8 @@ class Plotter:
         if n_curves:
             self._legend(axes[0], "best", 9, more=axes[1:] if any(f for _, _, f in rows) else ())
         else:
-            axes[0].text(0.5, 0.5, "Nothing to show for the chosen panels\n"
+            axes[0].text(0.5, 0.5, "Select variables in the list" if not names else
+                         "Nothing to show for the chosen panels\n"
                          "(Group delay needs complex data versus frequency)",
                          transform=axes[0].transAxes, ha="center", va="center", color="gray")
         self.relayout()
@@ -1691,6 +1823,15 @@ class Plotter:
             return None
         xs, ys = x[m], y[m]
         return float(xs[int(np.argmin(ys) if kind == "min" else np.argmax(ys))])
+
+    def go_points(self, idx, kind, level=None):
+        """special_points() of curve number idx in the visible X window -> (list of x, text)."""
+        if not (0 <= idx < len(self.curves)):
+            return [], "no curve"
+        label, x, y, ax = self.curves[idx]
+        lo, hi = sorted(self.ax.get_xlim())
+        return special_points(x, y, kind, lo, hi, level, db=self._suffix(ax) == " dB",
+                              power=is_density(label, self.density))
 
     def clear_cursors(self):
         self.cursors = [None, None]
@@ -2399,6 +2540,19 @@ def run_gui(path=None):
             ttk.Button(jb, text="Max", width=6, command=lambda: self.jump("max")).pack(side="left", padx=2)
             ttk.Label(jb, text="of the curve selected in the table (first row if none), visible window only",
                       foreground="gray").pack(side="left", padx=6)
+            gb = ttk.Frame(self.cur_frame)
+            gb.pack(fill="x", pady=(0, 2))
+            ttk.Label(gb, text="Go to:").pack(side="left")
+            self.go_kind = tk.StringVar(value=GO_KINDS[2])
+            ttk.Combobox(gb, textvariable=self.go_kind, values=GO_KINDS, state="readonly",
+                         width=17).pack(side="left", padx=3)
+            ttk.Label(gb, text="Level:").pack(side="left", padx=(6, 0))
+            self.go_level = tk.StringVar()
+            ttk.Entry(gb, textvariable=self.go_level, width=9).pack(side="left", padx=3)
+            ttk.Button(gb, text="◄", width=3, command=lambda: self.go(-1)).pack(side="left", padx=2)
+            ttk.Button(gb, text="►", width=3, command=lambda: self.go(+1)).pack(side="left", padx=2)
+            ttk.Label(gb, text="moves the cursor chosen above to the previous / next point on the selected curve "
+                               "(dB graphs: the level is in dB)", foreground="gray").pack(side="left", padx=6)
             ccols = ("curve", "a", "b", "d", "i")
             cheads = {"curve": "Curve", "a": "Y at A", "b": "Y at B", "d": "Δ (B - A)",
                       "i": "Noise A→B (rms)"}
@@ -2419,6 +2573,18 @@ def run_gui(path=None):
             left = ttk.Frame(body)
             left.pack(side="left", fill="y", padx=(6, 0))
             ttk.Label(left, text="Variables (Ctrl/Shift = multi)").pack(anchor="w")
+            fr = ttk.Frame(left)
+            fr.pack(fill="x", pady=(0, 2))
+            ttk.Label(fr, text="Filter:").pack(side="left")
+            self.filter_v = tk.StringVar()
+            fe = ttk.Entry(fr, textvariable=self.filter_v, width=14)
+            fe.pack(side="left", fill="x", expand=True, padx=(3, 2))
+            ttk.Button(fr, text="x", width=2, command=lambda: self.filter_v.set("")).pack(side="left")
+            self.filter_v.trace_add("write", lambda *a: self._fill_list())
+            fe.bind("<Escape>", lambda e: self.filter_v.set(""))
+            self._shown = []
+            self.sel = set()               # names of the selected variables (also those hidden by the filter)
+            self.file_order = []           # variable names in the order of the file (plot order)
             bf = ttk.Frame(left)
             bf.pack(side="bottom", fill="x", pady=(3, 0))
             ttk.Button(bf, text="Select all", command=self.select_all).pack(side="left", expand=True, fill="x")
@@ -2441,7 +2607,7 @@ def run_gui(path=None):
             sb.config(command=self.lb.yview)
             self.lb.pack(side="left", fill="y", expand=True)
             sb.pack(side="left", fill="y")
-            self.lb.bind("<<ListboxSelect>>", lambda e: self.on_select())
+            self.lb.bind("<<ListboxSelect>>", lambda e: self.on_list_select())
 
             self.nb = ttk.Notebook(body)
             self.nb.pack(side="left", fill="both", expand=True)
@@ -2519,28 +2685,13 @@ def run_gui(path=None):
             if not names:
                 messagebox.showwarning("Nothing to plot", "No plottable variables found in this file.")
                 return
-            old = {self.lb.get(i) for i in self.lb.curselection()}
+            old = set(self.sel)                          # a reload keeps the selection; the first open selects nothing
             if p != self.path:
                 self._reset_cursors()
             self.path, self.data = p, data
-            self.lb.delete(0, "end")
-            for n in names:
-                self.lb.insert("end", n)
-            keep = [i for i, n in enumerate(names) if n in old]
-            if not keep:
-                if (data.stepped or data.noise) and data.suggest:     # many steps x many variables is unreadable: start with the suggested one
-                    keep = [i for i, n in enumerate(names) if n in data.suggest]
-                elif data.stepped:                    # stepped, no suggestion: the output node only
-                    volts = [i for i, n in enumerate(names) if var_kind(data, n) == "voltage"] or [0]
-                    keep = [next((i for i in volts if "out" in names[i].lower()), volts[-1])]
-                elif data.deps[names[0]][0][0].lower() == "time":
-                    keep = list(range(len(names)))    # time-domain: show every test point together
-                else:                                 # default: all complex variables (or the first one)
-                    keep = ([i for i, n in enumerate(names) if np.iscomplexobj(data.deps[n][1])]
-                            or [i for i, n in enumerate(names) if "spectrum" in n.lower() and "[" not in n]
-                            or [0])
-            for i in keep:
-                self.lb.selection_set(i)
+            self.file_order = names
+            self.sel = {n for n in names if n in old}
+            self._fill_list()
             self.logx.set("freq" in data.deps[names[0]][0][0].lower())
             self.root.title(f"RF results viewer {VERSION} - {os.path.basename(p)}")
             self._sig = self._file_sig()
@@ -2719,16 +2870,9 @@ def run_gui(path=None):
         # -- math ---------------------------------------------------------------
         def _refresh_names(self, select=None):
             names = plottable_names(self.data)
-            old = {self.lb.get(i) for i in self.lb.curselection()}
-            self.lb.delete(0, "end")
-            for n in names:
-                self.lb.insert("end", n)
-            want = {select} if select else old
-            for i, n in enumerate(names):
-                if n in want:
-                    self.lb.selection_set(i)
-            if not self.lb.curselection() and names:
-                self.lb.selection_set(0)
+            self.file_order = names
+            self.sel = ({select} if select else set(self.sel)) & set(names)
+            self._fill_list()
             self.time_mode = None
             self._apply_mode()
             self._auto_panels()
@@ -2737,7 +2881,7 @@ def run_gui(path=None):
         def remove_selected_math(self):
             if not self.data:
                 return
-            gone = [self.lb.get(i) for i in self.lb.curselection() if self.lb.get(i) in self.data.custom]
+            gone = [n for n in self.selected_names() if n in self.data.custom]
             if not gone:
                 messagebox.showinfo("Remove math", "Select one of the variables created with Math... first.")
                 return
@@ -2756,7 +2900,7 @@ def run_gui(path=None):
             if not self.data:
                 messagebox.showinfo("Save CSV", "Open a results file first.")
                 return
-            names = [self.lb.get(i) for i in self.lb.curselection()]
+            names = self.selected_names()
             if not names:
                 messagebox.showinfo("Save CSV", "Select the variables to save in the list first\n"
                                     "(Select all saves everything).")
@@ -2972,7 +3116,7 @@ def run_gui(path=None):
             Only changes the check boxes when the kind of data changes, so manual choices stay."""
             if not self.data:
                 return
-            sel = [self.lb.get(i) for i in self.lb.curselection()]
+            sel = self.selected_names() or self.file_order[:1]
             kind = "complex" if any(np.iscomplexobj(self.data.deps[n][1]) for n in sel) else "real"
             if kind == self.last_kind:
                 return
@@ -2986,17 +3130,41 @@ def run_gui(path=None):
             self._auto_panels()
             self.replot()
 
-        def select_all(self):
-            self.lb.selection_set(0, "end")
+        def selected_names(self):
+            """Selected variables in file order (the plot order), including those hidden by the filter."""
+            return [n for n in self.file_order if n in self.sel]
+
+        def _visible_names(self):
+            return filter_names(sorted(self.file_order, key=variable_sort_key), self.filter_v.get())
+
+        def _fill_list(self):
+            """Fill the list: sorted (named nodes first), only names matching the filter; keep the selection."""
+            self.lb.delete(0, "end")
+            self._shown = self._visible_names()
+            for i, n in enumerate(self._shown):
+                self.lb.insert("end", n)
+                if n in self.sel:
+                    self.lb.selection_set(i)
+
+        def on_list_select(self):
+            """The list shows only part of the variables when a filter is set: update just those."""
+            picked = {self._shown[i] for i in self.lb.curselection()}
+            self.sel = (self.sel - set(self._shown)) | picked
             self.on_select()
 
-        def select_none(self):
-            self.lb.selection_clear(0, "end")
+        def select_all(self):                  # all shown variables (the filter limits it)
+            self.sel |= set(self._shown)
+            self._fill_list()
+            self.on_select()
+
+        def select_none(self):                 # all shown variables (no filter: everything)
+            self.sel -= set(self._shown)
+            self._fill_list()
             self.on_select()
 
         def _apply_mode(self):
             """Switch the menus between AC (frequency) and TRAN (time-domain) according to the selection."""
-            sel = [self.lb.get(i) for i in self.lb.curselection()]
+            sel = self.selected_names() or self.file_order[:1]       # nothing selected: the file's first variable decides
             if not sel or not self.data:
                 return
             tm = all(self.data.deps[n][0][0].lower() == "time" for n in sel)
@@ -3104,6 +3272,45 @@ def run_gui(path=None):
             self.xy.canvas.draw_idle()
             self.show_cursors(pl)
 
+        def go(self, step):
+            """Move the cursor to the previous (-1) / next (+1) special point of the selected curve."""
+            pl = self.xy.plotter
+            kids = self.cur_tab.get_children()
+            sel = self.cur_tab.selection()
+            iid = sel[0] if sel else (kids[0] if kids else None)
+            if iid is None:
+                return
+            kind, level = self.go_kind.get(), None
+            if kind == "Level crossing":
+                try:
+                    level = parse_level(self.go_level.get())
+                except ValueError as e:
+                    self.status.set(str(e))
+                    return
+            xs, note = pl.go_points(int(iid), kind, level)
+            if not xs:
+                self.status.set(f"{kind}: {note}")
+                return
+            if kind == "Rise 10-90 %":                       # both cursors: A at the start, B at the end of the edge
+                pl.cursors = [xs[0], xs[1]]
+                pl.draw_cursors()
+                msg = f"{note}:  Δx = {pl.xfmt(abs(xs[1] - xs[0]))}"
+            else:
+                c = 0 if self.jump_c.get() == "A" else 1
+                x0 = pl.cursors[c]
+                eps = 1e-9 * max(abs(xs[-1] - xs[0]), abs(xs[0]), 1e-300)
+                if len(xs) == 1 or x0 is None:
+                    k = 0 if step > 0 else len(xs) - 1
+                elif step > 0:
+                    k = next((i for i, v in enumerate(xs) if v > x0 + eps), 0)
+                else:
+                    k = next((i for i in range(len(xs) - 1, -1, -1) if xs[i] < x0 - eps), len(xs) - 1)
+                pl.set_cursor(c, xs[k])
+                msg = f"{kind}: point {k + 1} of {len(xs)} at {pl.xfmt(xs[k])}  |  {note}"
+            self.xy.canvas.draw_idle()
+            self.show_cursors(pl)
+            self.status.set(msg)
+
         def show_delta(self, plotter):
             t = plotter.delta_text()
             base = self.HINT_T if self.time_mode else self.HINT
@@ -3112,7 +3319,7 @@ def run_gui(path=None):
         def replot(self):
             if not self.data:
                 return
-            names = [self.lb.get(i) for i in self.lb.curselection()]
+            names = self.selected_names()
             self.xy.plotter.density = self.data.density
             self.xy.plotter.legend_mode = self.legend_v.get()
             self.smith.plotter.legend_mode = self.legend_v.get()
