@@ -47,6 +47,10 @@ Y axes: "Separate Y axis for V / I" puts currents on a right-hand axis and volta
     (AC panels and TRAN overlay); wheel zoom, markers and cursors work on both axes.
 Math (button under the variable list): new variables from expressions, e.g.  V(ot)-V(oi),  V(ot)/V(oi),  I(R1)*1k,
     db(V(ot)/V(oi)),  integ(I(C1)),  rms(V(ot)).  Each .step run is calculated separately.  "Remove math" deletes it.
+    Filters: median(y,n), hampel(y,n,k), savgol(y,n,order), gauss(y,sigma), lpf(y,fc), hpf(y,fc).
+    Fits: polyfit(y,order[,x1,x2]) and logfit(...) (against log10 x).  The Math window also has a "Polynomial fit"
+    panel: order, X range ("Use visible X range"), "Show coefficients" (equation, R2, slope; per decade for log X),
+    "Add fit curve" and "Add residual".
 Noise (QSPICE .noise): put cursors A and B -> the table column "Noise A→B (rms)" gives sqrt(integral of the
     spectral density between A and B) in volts rms; variables "... [cum rms]" plot the running integral versus frequency.
 QSPICE (.qraw): AC, TRAN, NOISE and .step runs (every step becomes its own curve, labelled e.g. "V(ot) [RA=2000]");
@@ -77,7 +81,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-10 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-14 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -780,6 +784,149 @@ _ALLOWED_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, as
                   ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv, ast.UAdd, ast.USub)
 
 
+# --- filters and polynomial fits used by the Math functions ------------------------------------------
+def _per_part(f, y):
+    """Apply a real-valued filter f to y; complex data: real and imaginary part separately."""
+    y = np.asarray(y)
+    if np.iscomplexobj(y):
+        return f(np.real(y).astype(float)) + 1j * f(np.imag(y).astype(float))
+    return f(y.astype(float))
+
+
+def _odd(n, size):
+    n = max(1, int(round(float(n))))
+    n += 1 - n % 2                               # window length must be odd
+    while n > size and n > 1:
+        n -= 2
+    return n
+
+
+def _windows(v, n, func):
+    """func(matrix of centred windows of n samples, edge padded) -> one value per sample (processed in chunks)."""
+    from numpy.lib.stride_tricks import sliding_window_view
+    n = _odd(n, len(v))
+    if len(v) == 0 or n == 1:
+        return v.copy()
+    w = sliding_window_view(np.pad(v, n // 2, mode="edge"), n)
+    out = np.empty(len(v))
+    rows = max(1, 4_000_000 // n)
+    for i in range(0, len(v), rows):
+        out[i:i + rows] = func(w[i:i + rows])
+    return out
+
+
+def median_filter(y, n=5):
+    """Running median over n samples (odd, edge padded): removes spikes and keeps edges."""
+    return _per_part(lambda v: _windows(v, n, lambda w: np.median(w, axis=1)), y)
+
+
+def hampel_filter(y, n=7, k=3.0):
+    """Replace samples further than k robust sigmas (MAD) from the running median by that median."""
+    def one(v):
+        med = _windows(v, n, lambda w: np.median(w, axis=1))
+        mad = _windows(v, n, lambda w: np.median(np.abs(w - np.median(w, axis=1)[:, None]), axis=1))
+        bad = np.abs(v - med) > float(k) * 1.4826 * mad
+        return np.where(bad, med, v)
+    return _per_part(one, y)
+
+
+def savgol_filter(y, n=11, order=2):
+    """Savitzky-Golay smoothing: local polynomial of the given order over n samples (uniform spacing assumed)."""
+    def one(v):
+        m = _odd(n, len(v))
+        o = min(max(0, int(order)), m - 1)
+        h = m // 2
+        if m == 1:
+            return v.copy()
+        a = np.vander(np.arange(-h, h + 1), o + 1, increasing=True).astype(float)
+        c = np.linalg.pinv(a)[0]
+        return np.convolve(np.pad(v, h, mode="edge"), c[::-1], mode="valid")
+    return _per_part(one, y)
+
+
+def gauss_filter(y, sigma=2.0):
+    """Gaussian smoothing, sigma in samples (edge padded)."""
+    def one(v):
+        s = max(0.1, float(sigma))
+        h = max(1, int(np.ceil(4 * s)))
+        k = np.exp(-0.5 * (np.arange(-h, h + 1) / s) ** 2)
+        return np.convolve(np.pad(v, h, mode="edge"), k / k.sum(), mode="valid")
+    return _per_part(one, y)
+
+
+def lowpass_filter(x, y, fc):
+    """First order RC low pass with corner frequency fc (Hz) applied along x (time).  Starts at y[0]."""
+    fc = float(fc)
+    if not fc > 0:
+        raise ValueError("lpf / hpf: the corner frequency must be > 0")
+    y = np.asarray(y)
+    if len(y) < 2:
+        return y.copy()
+    a = (1 - np.exp(-np.diff(np.asarray(x, float)) * 2 * np.pi * fc)).tolist()
+    vals = y.tolist()
+    s = vals[0]
+    out = [s]
+    for i in range(1, len(vals)):
+        s += a[i - 1] * (vals[i] - s)
+        out.append(s)
+    return np.array(out)
+
+
+def poly_fit(x, y, order=1, x1=None, x2=None, logx=False):
+    """Least squares polynomial of y against x (or log10 x) using only the points with x1 <= x <= x2.
+    -> (numpy Polynomial in t, t, mask of the points used)."""
+    order = int(round(float(order)))
+    if not 0 <= order <= 15:
+        raise ValueError("The fit order must be between 0 and 15")
+    x, y = np.asarray(x, float), np.asarray(y)
+    with np.errstate(all="ignore"):
+        t = np.log10(x) if logx else x.copy()
+    ok = np.isfinite(t) & np.isfinite(y)
+    if logx:
+        ok &= x > 0
+    lo = -np.inf if x1 is None else float(x1)
+    hi = np.inf if x2 is None else float(x2)
+    ok &= (x >= min(lo, hi)) & (x <= max(lo, hi))
+    if ok.sum() <= order:
+        raise ValueError(f"Fit of order {order} needs more than {order} points in the chosen X range "
+                         f"(found {int(ok.sum())})")
+    return np.polynomial.Polynomial.fit(t[ok], y[ok], order), t, ok
+
+
+def poly_fit_curve(x, y, order=1, x1=None, x2=None, logx=False):
+    """The fitted polynomial evaluated at every x of the curve (also outside the fitted range)."""
+    P, t, ok = poly_fit(x, y, order, x1, x2, logx)
+    out = np.full(len(t), np.nan, dtype=complex if np.iscomplexobj(y) else float)
+    good = np.isfinite(t)
+    out[good] = P(t[good])
+    return out
+
+
+def fit_report(x, y, order=1, x1=None, x2=None, logx=False, prefix=""):
+    """Text: polynomial coefficients, R^2 and rms error of the fit."""
+    P, t, ok = poly_fit(x, y, order, x1, x2, logx)
+    yy, ff = np.asarray(y)[ok], P(t[ok])
+    res = yy - ff
+    ss_res = float(np.sum(np.abs(res) ** 2))
+    ss_tot = float(np.sum(np.abs(yy - np.mean(yy)) ** 2))
+    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    c = P.convert().coef
+    tn = "log10(x)" if logx else "x"
+    terms = []
+    for k, ck in enumerate(c):
+        cs = f"{ck:.6g}"
+        terms.append(cs if k == 0 else f"({cs})*{tn}" if k == 1 else f"({cs})*{tn}^{k}")
+    xs = np.asarray(x, float)[ok]
+    head = f"{prefix}  " if prefix else ""
+    lines = [f"{head}y = " + " + ".join(terms),
+             f"    {len(yy)} points, x = {xs.min():.6g} ... {xs.max():.6g},   R2 = {r2:.6f},   "
+             f"rms error = {np.sqrt(ss_res / len(yy)):.4g}"]
+    if len(c) >= 2:
+        lines.append(f"    slope = {c[1]:.6g}" + (" per decade" if logx else " per unit of x") +
+                     ("  (at x = 0)" if len(c) > 2 and not logx else ""))
+    return "\n".join(lines)
+
+
 def _math_funcs(x):
     def tw_mean(y, power=1):                 # time (x) weighted mean of y**power over the whole sweep
         y = np.real(np.asarray(y, dtype=complex)) ** power if power != 1 else np.real(y)
@@ -814,11 +961,17 @@ def _math_funcs(x):
         "max": lambda y: float(np.max(np.real(y))), "min": lambda y: float(np.min(np.real(y))),
         "pkpk": lambda y: float(np.max(np.real(y)) - np.min(np.real(y))),
         "smooth": smooth, "norm": lambda y: np.asarray(y) / np.max(np.abs(y)), "gd": gd,
+        "median": median_filter, "hampel": hampel_filter, "savgol": savgol_filter, "gauss": gauss_filter,
+        "lpf": lambda y, fc: lowpass_filter(x, y, fc),
+        "hpf": lambda y, fc: np.asarray(y) - lowpass_filter(x, y, fc),
+        "polyfit": lambda y, order=1, x1=None, x2=None: poly_fit_curve(x, y, order, x1, x2, False),
+        "logfit": lambda y, order=1, x1=None, x2=None: poly_fit_curve(x, y, order, x1, x2, True),
     }
 
 
 MATH_FUNC_NAMES = ("abs", "db", "db10", "phase", "unwrap", "real", "imag", "conj", "sqrt", "log10", "ln", "exp",
-                   "sin", "cos", "atan2", "integ", "deriv", "mean", "rms", "max", "min", "pkpk", "smooth", "norm", "gd")
+                   "sin", "cos", "atan2", "integ", "deriv", "mean", "rms", "max", "min", "pkpk", "smooth", "norm", "gd",
+                   "median", "hampel", "savgol", "gauss", "lpf", "hpf", "polyfit", "logfit")
 
 
 def _compile_expr(data, expr):
@@ -856,9 +1009,9 @@ def _compile_expr(data, expr):
         if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, complex)):
             raise ValueError("Only numbers are allowed as constants")
         if isinstance(node, ast.Name) and not (node.id in mapping or node.id in funcs
-                                               or node.id in ("pi", "j", "x", "omega", "e")):
+                                               or node.id in ("pi", "j", "x", "omega", "e", "inf")):
             raise ValueError(f"Unknown name '{node.id}'. Use variable names from the list; "
-                             f"constants: pi, e, j, x (the X axis), omega")
+                             f"constants: pi, e, j, inf, x (the X axis), omega")
     return compile(tree, "<math>", "eval"), mapping
 
 
@@ -888,7 +1041,7 @@ def evaluate_math(data, expr):
         base = series[first_ph][1]
         label0, x, _ = base[k if len(base) > 1 else 0]
         x = np.asarray(x, dtype=float)
-        env = {"pi": np.pi, "e": np.e, "j": 1j, "x": x, "omega": 2 * np.pi * x}
+        env = {"pi": np.pi, "e": np.e, "j": 1j, "x": x, "omega": 2 * np.pi * x, "inf": np.inf}
         env.update(_math_funcs(x))
         for ph, nm in mapping.items():
             if nm in data.deps:
@@ -3037,7 +3190,7 @@ def run_gui(path=None):
                 return
             dlg = tk.Toplevel(self.root)
             dlg.title("Math on results")
-            dlg.geometry("760x520")
+            dlg.geometry("780x720")
             dlg.transient(self.root)
             n = 1
             while f"M{n}" in self.data.deps:
@@ -3086,18 +3239,98 @@ def run_gui(path=None):
             help_txt = ("Examples:   V(ot)-V(oi)    V(ot)/V(oi)    V(ot)*2.5    I(R1)*1k    V(ot)*I(C1)\n"
                         "db(V(ot)/V(oi))    phase(V(ot))    mean(V(ot))    rms(V(ot))    integ(I(C1))/1u\n"
                         "deriv(V(ot))    gd(V(ot))    smooth(V(ot),9)    abs(V(ot))^2/50\n"
+                        "Filters:  median(y,n) running median (spikes)   hampel(y,n,k) spike remover   savgol(y,n,order)\n"
+                        "          gauss(y,sigma)   lpf(y,fc) / hpf(y,fc) first order RC along the X axis (time)\n"
+                        "Fits:     polyfit(y,order[,x1,x2])   logfit(y,order[,x1,x2]) (against log10 x);  inf = no limit\n"
                         "Numbers accept SI suffixes: 1k  2.2meg  10u  4.7n  (m = milli, meg = mega).\n"
                         "Constants: pi  e  j  x (the X axis)  omega (=2*pi*x).   Works on every .step run.")
             ttk.Label(rf, text=help_txt, foreground="gray", justify="left").pack(anchor="w", pady=(10, 0))
-            ttk.Label(dlg, textvariable=err_v, foreground="#c00000", wraplength=720, justify="left").pack(anchor="w", padx=8)
+            # -- polynomial fit of the expression ---------------------------------------------
+            fitf = ttk.LabelFrame(dlg, text="Polynomial fit of the expression above  (order 1 = straight line)")
+            fitf.pack(fill="x", padx=8, pady=(4, 2))
+            order_v, x1_v, x2_v, xs_v = tk.StringVar(value="1"), tk.StringVar(), tk.StringVar(), tk.StringVar(value="Linear X")
+            fr = ttk.Frame(fitf)
+            fr.pack(fill="x", padx=4, pady=(4, 2))
+            ttk.Label(fr, text="Order:").pack(side="left")
+            ttk.Entry(fr, textvariable=order_v, width=4).pack(side="left", padx=(2, 10))
+            ttk.Label(fr, text="X from:").pack(side="left")
+            ttk.Entry(fr, textvariable=x1_v, width=10).pack(side="left", padx=(2, 6))
+            ttk.Label(fr, text="to:").pack(side="left")
+            ttk.Entry(fr, textvariable=x2_v, width=10).pack(side="left", padx=(2, 10))
+            ttk.Combobox(fr, textvariable=xs_v, values=["Linear X", "Log10(X)  (slope per decade)"],
+                         state="readonly", width=26).pack(side="left", padx=2)
+            fr2 = ttk.Frame(fitf)
+            fr2.pack(fill="x", padx=4, pady=2)
+            fit_txt = tk.Text(fitf, height=6, wrap="word", font=("TkFixedFont", 9))
 
-            def do_add(close=False):
+            def fit_args():
                 try:
-                    nm = add_math(self.data, name_v.get(), expr_v.get(), side_v.get())
+                    order = int(float(order_v.get().replace(",", ".")))
+                except ValueError:
+                    raise ValueError("Fit order: type a whole number, e.g. 1 or 2")
+                lo = parse_level(x1_v.get()) if x1_v.get().strip() else None
+                hi = parse_level(x2_v.get()) if x2_v.get().strip() else None
+                return order, lo, hi, xs_v.get().startswith("Log")
+
+            def fit_expr(residual=False):
+                expr = expr_v.get().strip()
+                if not expr:
+                    raise ValueError("Type the expression to fit first, e.g. V(ot) or db(V(ot)/V(oi))")
+                order, lo, hi, logx = fit_args()
+                args = str(order)
+                if lo is not None or hi is not None:
+                    args += ", %s, %s" % ("-inf" if lo is None else f"{lo:.12g}", "inf" if hi is None else f"{hi:.12g}")
+                f = f"{'logfit' if logx else 'polyfit'}({expr}, {args})"
+                return f"({expr}) - {f}" if residual else f
+
+            def visible_range():
+                try:
+                    lo, hi = sorted(self.xy.plotter.ax.get_xlim())
+                except Exception:
+                    err_v.set("No graph to take the X range from")
+                    return
+                x1_v.set(f"{lo:.6g}")
+                x2_v.set(f"{hi:.6g}")
+
+            def show_fit():
+                try:
+                    order, lo, hi, logx = fit_args()
+                    if not expr_v.get().strip():
+                        raise ValueError("Type the expression to fit first, e.g. V(ot) or db(V(ot)/V(oi))")
+                    _, out, _ = evaluate_math(self.data, expr_v.get())
+                    txt = "\n".join(fit_report(x, y, order, lo, hi, logx, prefix=f"[{t}]" if t else "")
+                                    for t, x, y in out)
                 except Exception as e:
                     err_v.set(str(e))
                     return
-                self.math_defs = [d for d in self.math_defs if d[0] != nm] + [(nm, expr_v.get(), side_v.get())]
+                err_v.set("")
+                fit_txt.config(state="normal")
+                fit_txt.delete("1.0", "end")
+                fit_txt.insert("1.0", txt)
+
+            def add_fit(residual=False):
+                try:
+                    e = fit_expr(residual)
+                except Exception as ex:
+                    err_v.set(str(ex))
+                    return
+                do_add(expr=e)
+
+            ttk.Button(fr2, text="Use visible X range", command=visible_range).pack(side="left")
+            ttk.Button(fr2, text="Show coefficients", command=show_fit).pack(side="left", padx=6)
+            ttk.Button(fr2, text="Add fit curve", command=lambda: add_fit(False)).pack(side="left")
+            ttk.Button(fr2, text="Add residual (y - fit)", command=lambda: add_fit(True)).pack(side="left", padx=6)
+            fit_txt.pack(fill="x", padx=4, pady=(2, 4))
+            ttk.Label(dlg, textvariable=err_v, foreground="#c00000", wraplength=720, justify="left").pack(anchor="w", padx=8)
+
+            def do_add(close=False, expr=None):
+                expr = expr_v.get() if expr is None else expr
+                try:
+                    nm = add_math(self.data, name_v.get(), expr, side_v.get())
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                self.math_defs = [d for d in self.math_defs if d[0] != nm] + [(nm, expr, side_v.get())]
                 err_v.set("")
                 self._refresh_names(select=nm)
                 vl.delete(0, "end")
