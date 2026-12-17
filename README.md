@@ -23,6 +23,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Separate Y axes for voltage and current; engineering tick labels (m, u, n, k, M, G)
 - Math window (expressions on results, e.g. `db(V(ot)/V(oi))`, `integ(I(C1))`)
 - Math filters: `median`, `hampel` (spike removal), `savgol`, `gauss`, `lpf` / `hpf`; polynomial fit (`polyfit`, `logfit`) with a Fit panel showing the equation, R2 and slope per decade
+- Y min / Y max boxes for the XY graphs, automatic S11 / S21 Math variables on open (AUTO_MATH), Eye / TDECQ button (needs eye_view.py)
 - FFT of TRAN data with windows and THD
 - Port loads (R, L, C) on S-parameter files, separate S / Y / Z graphs
 - Save selected variables (including Math results) as CSV: "Save selected as CSV..." under the variable list

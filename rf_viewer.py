@@ -51,6 +51,10 @@ Math (button under the variable list): new variables from expressions, e.g.  V(o
     Fits: polyfit(y,order[,x1,x2]) and logfit(...) (against log10 x).  The Math window also has a "Polynomial fit"
     panel: order, X range ("Use visible X range"), "Show coefficients" (equation, R2, slope; per decade for log X),
     "Add fit curve" and "Add residual".
+Y min / Y max (top right): fixed Y limits of the XY graphs (the dB graphs when there are any); empty = automatic.
+AUTO_MATH: when a file is opened, S11_<in> = 2*V(in)-1 is added for every node "in", "in2" ...  and S21_<popt> for the
+    nodes in AUTO_S21 (the S21 equation of the schematic); they appear in the variable list like any Math variable.
+Eye / TDECQ (button in the time-domain bar): eye diagram window; needs eye_view.py next to rf_viewer.py.
 Noise (QSPICE .noise): put cursors A and B -> the table column "Noise A→B (rms)" gives sqrt(integral of the
     spectral density between A and B) in volts rms; variables "... [cum rms]" plot the running integral versus frequency.
 QSPICE (.qraw): AC, TRAN, NOISE and .step runs (every step becomes its own curve, labelled e.g. "V(ot) [RA=2000]");
@@ -81,7 +85,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-14 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-17 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -1088,6 +1092,61 @@ def add_math(data, name, expr, side="Auto"):
     else:
         data.kinds[name] = "current" if all(var_kind(data, u) == "current" for u in used) else "voltage"
     return name
+
+
+# Math variables added automatically when a file with these nodes is opened.  They are linear and complex, so the
+# "dB" mode of the viewer shows them in dB (and Phase shows the phase):
+#   S11_<in>   = 2*V(in) - 1                           (one 1 V AC source behind 50 Ohm per circuit)
+#   S21_<popt> = 2*V(popt) * Hsinc * Hlf               (the S21 equation of the schematic, equal to the ADS S21;
+#                                                       Hsinc and Hlf are taken from the file when it has them)
+# Node names are matched with or without a prefix such as "ac.".
+AUTO_S21 = ("popt1", "popt2")
+S21_FALLBACK = ("sin(pi*x*120*3.3/3e14)/(pi*x*120*3.3/3e14)"
+                "*exp(ln(10)*4/120*exp(-0.28*x/1e9))")     # Hsinc*Hlf with Lactive = 120, as in the schematic
+
+
+def _find_var(data, base):
+    """Name of the variable 'base' (e.g. 'v(popt1)', 'hsinc') in the file, with or without a prefix like 'ac.'."""
+    want = base.lower()
+    for n in data.deps:
+        low = n.lower()
+        if low == want or low.endswith("." + want):
+            return n
+    return None
+
+
+def _find_voltage(data, node):
+    """Variable name of V(node) in the file, e.g. 'ac.v(popt1)' or 'V(popt1)', or None."""
+    return _find_var(data, f"v({node})")
+
+
+def add_auto_math(data):
+    """Add S11 for every input node 'in', 'in2', ... and S21 for the nodes in AUTO_S21 that exist.
+    -> [(name, expr, side)] that were added."""
+    added = []
+
+    def put(name, expr):
+        if name in data.deps:
+            return
+        try:
+            add_math(data, name, expr, "Auto")
+            added.append((name, expr, "Auto"))
+        except Exception:
+            pass
+
+    ins = sorted((m.group(1).lower() for n in data.deps for m in [re.match(r"(?:.*\.)?v\((in\d*)\)$", n, re.I)] if m),
+                 key=lambda t: (len(t), t))
+    for node in ins:
+        vi = _find_voltage(data, node)
+        if vi:
+            put(f"S11_{node}", f"2*{vi}-1")
+    hs, hl = _find_var(data, "hsinc"), _find_var(data, "hlf")
+    factor = f"{hs}*{hl}" if hs and hl else S21_FALLBACK
+    for node in AUTO_S21:
+        vo = _find_voltage(data, node)
+        if vo:
+            put(f"S21_{node}", f"2*{vo}*{factor}")
+    return added
 
 
 def remove_math(data, name):
@@ -2643,6 +2702,17 @@ def run_gui(path=None):
             top2 = ttk.Frame(root)
             top2.pack(side="top", fill="x", padx=6, pady=(0, 4))
 
+            # --- Y axis limits of the XY graphs (empty = automatic)
+            self.ymin_v, self.ymax_v = tk.StringVar(), tk.StringVar()
+            yf = ttk.Frame(top2)
+            yf.pack(side="right", padx=(8, 0))
+            for text, var in (("Y min", self.ymin_v), ("Y max", self.ymax_v)):
+                ttk.Label(yf, text=text).pack(side="left", padx=(6, 2))
+                ey = ttk.Entry(yf, textvariable=var, width=7)
+                ey.pack(side="left")
+                ey.bind("<Return>", lambda e: self.replot())
+                ey.bind("<FocusOut>", lambda e: self.replot())
+
             # --- AC bar (frequency-domain data)
             self.ac_bar = ttk.Frame(top2)
             self.ac_bar.pack(side="left")
@@ -2685,6 +2755,7 @@ def run_gui(path=None):
             ttk.Checkbutton(self.tr_bar, text="Measurements table (visible window)",
                             variable=self.show_meas, command=self._place_meas).pack(side="left", padx=4)
             ttk.Button(self.tr_bar, text="FFT...", command=self.open_fft).pack(side="left", padx=10)
+            ttk.Button(self.tr_bar, text="Eye / TDECQ...", command=self.open_eye).pack(side="left")
             self.time_mode = None
 
             # status line and measurement table are packed BEFORE the body so they are never squeezed out
@@ -2848,6 +2919,8 @@ def run_gui(path=None):
                     self.math_defs.append((nm, ex, sd))
                 except Exception:
                     pass
+            if p != self.path:                            # a newly opened file gets the AUTO_MATH dB curves
+                self.math_defs += add_auto_math(data)
             tdefs = self.term_defs if p == self.path else []
             self.term_defs = []
             for tg, zr, ld, zn, _nm, sc in tdefs:           # keep the port loads when the same file is reloaded
@@ -3040,6 +3113,26 @@ def run_gui(path=None):
                     w.configure(command=compute)
             lbx.bind("<<ListboxSelect>>", compute)
             compute()
+
+        # -- eye / TDECQ --------------------------------------------------------
+        def open_eye(self):
+            if not self.data or not self.time_mode:
+                messagebox.showinfo("Eye / TDECQ", "Eye diagrams work on time-domain (TRAN) data.")
+                return
+            try:
+                import eye_view
+            except ImportError:
+                messagebox.showinfo("Eye / TDECQ", "The module eye_view.py was not found next to rf_viewer.py.\n"
+                                    "Copy eye_view.py into the same folder.")
+                return
+            curves = {}
+            for nm in plottable_names(self.data):
+                if self.data.deps[nm][0][0].lower() != "time":
+                    continue
+                for label, x, y, *_ in build_series(self.data, nm)[1]:
+                    t, first = np.unique(np.real(x), return_index=True)
+                    curves[label] = (t, np.real(y)[first])
+            eye_view.EyeWindow(self.root, eye_view.Path(self.path).resolve(), curves)
 
         # -- math ---------------------------------------------------------------
         def _refresh_names(self, select=None):
@@ -3573,6 +3666,26 @@ def run_gui(path=None):
             base = self.HINT_T if self.time_mode else self.HINT
             self.status.set((t + "      |      " if t else "") + base)
 
+        def apply_ylim(self):
+            """Y min / Y max boxes: limit the dB graphs, or every XY graph when none of them is in dB.
+            An empty box keeps the automatic limit.  -> text for the status line ('' when all is well)."""
+            lo_t, hi_t = self.ymin_v.get().strip(), self.ymax_v.get().strip()
+            if not (lo_t or hi_t):
+                return ""
+            try:
+                lo = float(lo_t) if lo_t else None
+                hi = float(hi_t) if hi_t else None
+            except ValueError:
+                return "  |  Y min / Y max: type plain numbers, e.g. -20 and 15"
+            if lo is not None and hi is not None and lo >= hi:
+                return "  |  Y min must be smaller than Y max"
+            axes = self.xy.plotter.axes
+            for ax in [a for a in axes if a.get_ylabel().startswith("dB")] or axes:
+                if ax.get_yscale() == "log" and ((lo is not None and lo <= 0) or (hi is not None and hi <= 0)):
+                    continue
+                ax.set_ylim(bottom=lo, top=hi)
+            return ""
+
         def replot(self):
             if not self.data:
                 return
@@ -3583,11 +3696,12 @@ def run_gui(path=None):
             if self.time_mode:
                 self.xy.plotter.plot_time(self.data, names, self.layout.get(), self.grid.get(), self.split.get())
                 self.xy.plotter.ax.callbacks.connect("xlim_changed", self._on_xlim)
+                ynote = self.apply_ylim()
                 self.xy.plotter.draw_cursors()
                 self.show_cursors(self.xy.plotter)
                 self.xy.refresh()
                 self.update_measure()
-                self.status.set(self.HINT_T)
+                self.status.set(self.HINT_T + ynote)
                 return
             self.xy.plotter.plot(self.data, names, self.selected_panels(), self.logx.get(),
                                  self.logy.get(), self.grid.get(), self.unwrap.get(), self.split.get(),
@@ -3595,12 +3709,13 @@ def run_gui(path=None):
             skipped = self.smith.plotter.plot(self.data, names, self.smith_kind(),
                                               self.get_z0(), self.grid.get(), self.sgrid.get(),
                                               self.smith_sep.get())
+            ynote = self.apply_ylim()
             self.xy.plotter.draw_cursors()
             self.show_cursors(self.xy.plotter)
             self.xy.refresh()
             self.smith.refresh()
             note = f"  |  Smith skips real-valued: {', '.join(skipped)}" if skipped else ""
-            self.status.set(self.HINT + note)
+            self.status.set(self.HINT + note + ynote)
 
         def clear_markers(self):
             self.xy.clear_markers()
