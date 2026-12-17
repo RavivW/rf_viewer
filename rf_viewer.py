@@ -66,6 +66,7 @@ Controls (both tabs)
     Mouse wheel          zoom in/out around the pointer (XY tab: Ctrl = X only, Shift = Y only; or the "Wheel zoom" selector)
     Toolbar magnifier    drag a rectangle to zoom to it;  cross-arrows = pan;  house = full view
     Left click           place a marker on the nearest point (when no toolbar tool is active)
+    Left drag            draw a rectangle (dashed); on release the graph zooms to it (toolbar Back/Home undo it)
 Smith tab
     "Smith input" says what the selected variables are: Gamma (S-parameters), Z [ohm] or Y [S];
     Z / Y are converted with the chosen Z0.  "Auto (by name)" (default) treats s_1_1 / S[1,1] as Gamma and
@@ -85,7 +86,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-17 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-17 b"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -2534,6 +2535,7 @@ def run_gui(path=None):
             self.on_marker = on_marker
             self.on_cursor = on_cursor
             self._drag = None
+            self._rb = None                # rubber-band zoom: [x0, y0, axes, patch or None]
             self.zoom_mode = "XY"          # wheel zoom: "XY" | "X only" | "Y only"
             self.fig = Figure(figsize=(8, 6), dpi=100)
             self.plotter = Plotter(self.fig) if kind == "xy" else SmithPlotter(self.fig)
@@ -2595,12 +2597,65 @@ def run_gui(path=None):
             if self.on_cursor:
                 self.on_cursor(pl)
 
+        @staticmethod
+        def _clip_px(ax, x, y):
+            bb = ax.bbox
+            return min(max(x, bb.x0), bb.x1), min(max(y, bb.y0), bb.y1)
+
         def on_motion(self, ev):
             if self._drag is not None and ev.x is not None:
                 self._move_cursor(ev)
+                return
+            rb = self._rb
+            if rb is None or ev.x is None:
+                return
+            x0, y0, ax, patch = rb
+            if patch is None and (abs(ev.x - x0) < 5 and abs(ev.y - y0) < 5):
+                return                                    # still a click, not a drag
+            x1, y1 = self._clip_px(ax, ev.x, ev.y)
+            inv = ax.transData.inverted()
+            (dx0, dy0), (dx1, dy1) = inv.transform((x0, y0)), inv.transform((x1, y1))
+            if patch is None:
+                from matplotlib.patches import Rectangle
+                patch = Rectangle((0, 0), 1, 1, fill=True, fc=(0.2, 0.4, 1.0, 0.12), ec="#1f4fd8",
+                                  lw=1.2, ls="--", zorder=100, transform=ax.transData)
+                ax.add_patch(patch)
+                rb[3] = patch
+            patch.set_xy((min(dx0, dx1), min(dy0, dy1)))
+            patch.set_width(abs(dx1 - dx0))
+            patch.set_height(abs(dy1 - dy0))
+            self.canvas.draw_idle()
+
+        def _finish_zoom(self, ev):
+            """Left button released: zoom to the dashed rectangle, or (plain click) place the marker."""
+            x0, y0, ax, patch = self._rb
+            self._rb = None
+            if patch is None:
+                self.plotter.add_marker(x0, y0, ax)
+                self.canvas.draw_idle()
+                if self.on_marker and hasattr(self.plotter, "delta_text"):
+                    self.on_marker(self.plotter)
+                return
+            patch.remove()
+            x1, y1 = self._clip_px(ax, ev.x if ev.x is not None else x0, ev.y if ev.y is not None else y0)
+            if abs(x1 - x0) < 3 or abs(y1 - y0) < 3:      # degenerate rectangle: ignore
+                self.canvas.draw_idle()
+                return
+            group = self.plotter.group_of(ax) if self.kind == "xy" else [ax]
+            inv = ax.transData.inverted()
+            xa, xb = sorted((inv.transform((x0, y0))[0], inv.transform((x1, y1))[0]))
+            ax.set_xlim(xa, xb)
+            for a in group:                              # twin Y axes: the same screen rows
+                ia = a.transData.inverted()
+                ya, yb = sorted((ia.transform((x0, y0))[1], ia.transform((x1, y1))[1]))
+                a.set_ylim(ya, yb)
+            self.canvas.draw_idle()
+            self.toolbar.push_current()                  # so the toolbar Back / Home buttons undo it
 
         def on_release(self, ev):
             self._drag = None
+            if self._rb is not None:
+                self._finish_zoom(ev)
 
         def on_click(self, ev):
             if str(self.toolbar.mode) or ev.x is None or self._over_legend(ev):
@@ -2623,19 +2678,16 @@ def run_gui(path=None):
                         return
             if ev.inaxes is None or ev.button != 1:
                 return
-            self.plotter.add_marker(ev.x, ev.y, ev.inaxes)
-            self.canvas.draw_idle()
-            if self.on_marker and hasattr(self.plotter, "delta_text"):
-                self.on_marker(self.plotter)
+            self._rb = [ev.x, ev.y, ev.inaxes, None]      # marker or rectangle zoom: decided on release
 
         def clear_markers(self):
             self.plotter.clear_markers()
             self.canvas.draw_idle()
 
     class App:
-        HINT = ("Wheel: zoom (XY: Ctrl = X only, Shift = Y only)  |  Toolbar magnifier: zoom rectangle  |  "
+        HINT = ("Wheel: zoom (XY: Ctrl = X only, Shift = Y only)  |  Left drag: zoom to rectangle  |  "
                 "Left click: point marker  |  Right click / drag: cursors A, B")
-        HINT_T = ("Wheel: zoom (Ctrl = X only, Shift = Y only)  |  Toolbar magnifier: zoom rectangle  |  "
+        HINT_T = ("Wheel: zoom (Ctrl = X only, Shift = Y only)  |  Left drag: zoom to rectangle  |  "
                   "Left click two points: Δt, 1/Δt, ΔV  |  Right click / drag: cursors A, B  |  Table = min/max/mean/RMS of the visible window")
 
         def __init__(self, root):

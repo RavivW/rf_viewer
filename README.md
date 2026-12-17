@@ -22,6 +22,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Noise: integral between the cursors, cumulative rms curve (QSPICE)
 - Separate Y axes for voltage and current; engineering tick labels (m, u, n, k, M, G)
 - Math window (expressions on results, e.g. `db(V(ot)/V(oi))`, `integ(I(C1))`)
+- Left drag on a graph: dashed zoom rectangle (click without drag = marker; toolbar Back/Home undo the zoom)
 - Math filters: `median`, `hampel` (spike removal), `savgol`, `gauss`, `lpf` / `hpf`; polynomial fit (`polyfit`, `logfit`) with a Fit panel showing the equation, R2 and slope per decade
 - Y min / Y max boxes for the XY graphs, automatic S11 / S21 Math variables on open (AUTO_MATH), Eye / TDECQ button (needs eye_view.py)
 - Eye / TDECQ window: `eye_view.py`, `eye_tdecq.py`, `tdecq.py` (keep the three next to `rf_viewer.py`; the TDECQ calculation needs the Python that comes with Keysight ADS, the eye diagrams do not)
