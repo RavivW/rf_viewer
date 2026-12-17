@@ -89,7 +89,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-17 d"      # raise on every change; shown in the window title
+VERSION = "2026-12-17 e"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -2559,6 +2559,42 @@ def run_gui(path=None):
             self.canvas.mpl_connect("motion_notify_event", self.on_motion)
             self.canvas.mpl_connect("button_release_event", self.on_release)
 
+        # -- keep the user's zoom when the plot is rebuilt (signal added, Reload, option changed) --
+        def _view_state(self):
+            return [(a.get_ylabel(), a.get_xscale(), a.get_yscale(), tuple(a.get_xlim()), tuple(a.get_ylim()))
+                    for a in self.fig.axes]
+
+        def mark_auto(self):
+            """Call right after a plot is built: remembers the automatic (unzoomed) view."""
+            self._auto_view = self._view_state()
+
+        def capture_view(self):
+            """The current zoomed view, or None when the user did not zoom (the view is still the automatic one)."""
+            cur, auto = self._view_state(), getattr(self, "_auto_view", None)
+            if not cur or auto is None or len(cur) != len(auto):
+                return None
+            same = all(np.allclose(c[3] + c[4], a[3] + a[4], rtol=1e-9, atol=0) for c, a in zip(cur, auto))
+            return None if same else cur
+
+        def restore_view(self, saved, keep_y=True):
+            """Re-apply a captured view to the axes of the new plot that match (same Y label, same scales)."""
+            if not saved:
+                return
+            pool = {}
+            for lab, xs, ys, xl, yl in saved:
+                pool.setdefault(lab, []).append((xs, ys, xl, yl))
+            for a in self.fig.axes:
+                items = pool.get(a.get_ylabel())
+                if not items:
+                    continue
+                xs, ys, xl, yl = items.pop(0)
+                if xs == a.get_xscale():
+                    a.set_xlim(xl)
+                if keep_y and ys == a.get_yscale():
+                    a.set_ylim(yl)
+            self.canvas.draw_idle()
+            self.toolbar.push_current()                  # Back returns to the full view, Home too
+
         def refresh(self):
             self.canvas.draw_idle()
             self.toolbar.update()          # forget old zoom history ...
@@ -2893,6 +2929,7 @@ def run_gui(path=None):
             self.filter_v.trace_add("write", lambda *a: self._fill_list())
             fe.bind("<Escape>", lambda e: self.filter_v.set(""))
             self._shown = []
+            self._fresh_view, self._ysig = True, ("", "")     # zoom is kept across replots unless a new file / mode
             self.sel = set()               # names of the selected variables (also those hidden by the filter)
             self.file_order = []           # variable names in the order of the file (plot order)
             bf = ttk.Frame(left)
@@ -3000,6 +3037,7 @@ def run_gui(path=None):
             old = set(self.sel)                          # a reload keeps the selection; the first open selects nothing
             if p != self.path:
                 self._reset_cursors()
+                self._fresh_view = True
             self.path, self.data = p, data
             self.file_order = names
             self.sel = {n for n in names if n in old}
@@ -3585,6 +3623,7 @@ def run_gui(path=None):
             if tm == self.time_mode:
                 return
             self.time_mode = tm
+            self._fresh_view = True
             self._reset_cursors()
             if tm:
                 self.ac_opts.pack_forget()
@@ -3756,6 +3795,12 @@ def run_gui(path=None):
         def replot(self):
             if not self.data:
                 return
+            fresh, self._fresh_view = self._fresh_view, False      # a new file / another mode starts unzoomed
+            keep_xy = None if fresh else self.xy.capture_view()
+            keep_sm = None if fresh else self.smith.capture_view()
+            ysig = (self.ymin_v.get().strip(), self.ymax_v.get().strip())
+            keep_y = ysig == self._ysig                           # new Y min / Y max: let them decide Y
+            self._ysig = ysig
             names = self.selected_names()
             self.xy.plotter.density = self.data.density
             self.xy.plotter.legend_mode = self.legend_v.get()
@@ -3766,7 +3811,9 @@ def run_gui(path=None):
                 ynote = self.apply_ylim()
                 self.xy.plotter.draw_cursors()
                 self.show_cursors(self.xy.plotter)
+                self.xy.mark_auto()
                 self.xy.refresh()
+                self.xy.restore_view(keep_xy, keep_y)
                 self.update_measure()
                 self.status.set(self.HINT_T + ynote)
                 return
@@ -3779,8 +3826,12 @@ def run_gui(path=None):
             ynote = self.apply_ylim()
             self.xy.plotter.draw_cursors()
             self.show_cursors(self.xy.plotter)
+            self.xy.mark_auto()
+            self.smith.mark_auto()
             self.xy.refresh()
             self.smith.refresh()
+            self.xy.restore_view(keep_xy, keep_y)
+            self.smith.restore_view(keep_sm)
             note = f"  |  Smith skips real-valued: {', '.join(skipped)}" if skipped else ""
             self.status.set(self.HINT + note + ynote)
 
