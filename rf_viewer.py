@@ -66,7 +66,9 @@ Controls (both tabs)
     Mouse wheel          zoom in/out around the pointer (XY tab: Ctrl = X only, Shift = Y only; or the "Wheel zoom" selector)
     Toolbar magnifier    drag a rectangle to zoom to it;  cross-arrows = pan;  house = full view
     Left click           place a marker on the nearest point (when no toolbar tool is active)
-    Left drag            draw a rectangle (dashed); on release the graph zooms to it (toolbar Back/Home undo it)
+    Left drag            draw a rectangle (dashed); on release the graph zooms to it (toolbar Back/Home undo it).
+                         Starting exactly on a cursor line (4 px) drags the cursor instead: hold Shift to zoom there;
+                         the right button always moves the nearest cursor
 Smith tab
     "Smith input" says what the selected variables are: Gamma (S-parameters), Z [ohm] or Y [S];
     Z / Y are converted with the chosen Z0.  "Auto (by name)" (default) treats s_1_1 / S[1,1] as Gamma and
@@ -86,7 +88,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-17 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-17 c"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -2671,9 +2673,11 @@ def run_gui(path=None):
                         self._drag = pl.nearest_cursor(ev.x)[0]
                     self._move_cursor(ev)
                     return
-                if ev.button == 1:                                   # left button on a cursor line: drag it
-                    near = pl.nearest_cursor(ev.x)
-                    if near and near[1] <= 8:
+                if ev.button == 1:                                   # left button right on a cursor line: drag it
+                    st = getattr(getattr(ev, "guiEvent", None), "state", 0)
+                    shift = "shift" in (ev.key or "") or (isinstance(st, int) and bool(st & 0x1))
+                    near = None if shift else pl.nearest_cursor(ev.x)    # Shift + drag: zoom even over a cursor line
+                    if near and near[1] <= 4:
                         self._drag = near[0]
                         return
             if ev.inaxes is None or ev.button != 1:
@@ -2685,9 +2689,9 @@ def run_gui(path=None):
             self.canvas.draw_idle()
 
     class App:
-        HINT = ("Wheel: zoom (XY: Ctrl = X only, Shift = Y only)  |  Left drag: zoom to rectangle  |  "
+        HINT = ("Wheel: zoom (XY: Ctrl = X only, Shift = Y only)  |  Left drag: zoom (Shift on a cursor line)  |  "
                 "Left click: point marker  |  Right click / drag: cursors A, B")
-        HINT_T = ("Wheel: zoom (Ctrl = X only, Shift = Y only)  |  Left drag: zoom to rectangle  |  "
+        HINT_T = ("Wheel: zoom (Ctrl = X only, Shift = Y only)  |  Left drag: zoom (Shift on a cursor line)  |  "
                   "Left click two points: Δt, 1/Δt, ΔV  |  Right click / drag: cursors A, B  |  Table = min/max/mean/RMS of the visible window")
 
         def __init__(self, root):
@@ -3534,7 +3538,9 @@ def run_gui(path=None):
             return [n for n in self.file_order if n in self.sel]
 
         def _visible_names(self):
-            return filter_names(sorted(self.file_order, key=variable_sort_key), self.filter_v.get())
+            """Names matching the filter, plus every selected name (so a selected signal can always be unselected)."""
+            keep = set(filter_names(self.file_order, self.filter_v.get())) | set(self.sel)
+            return sorted((n for n in self.file_order if n in keep), key=variable_sort_key)
 
         def _fill_list(self):
             """Fill the list: sorted (named nodes first), only names matching the filter; keep the selection."""
