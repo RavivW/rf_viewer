@@ -68,7 +68,8 @@ Controls (both tabs)
     Left click           place a marker on the nearest point (when no toolbar tool is active)
     Left drag            draw a rectangle (dashed); on release the graph zooms to it (toolbar Back/Home undo it).
                          Starting exactly on a cursor line (4 px) drags the cursor instead: hold Shift to zoom there;
-                         the right button always moves the nearest cursor
+                         the right button moves the nearest cursor
+                         (a cursor that is out of the zoomed view is brought back first)
 Smith tab
     "Smith input" says what the selected variables are: Gamma (S-parameters), Z [ohm] or Y [S];
     Z / Y are converted with the chosen Z0.  "Auto (by name)" (default) treats s_1_1 / S[1,1] as Gamma and
@@ -88,7 +89,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-17 c"      # raise on every change; shown in the window title
+VERSION = "2026-12-17 d"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -2073,6 +2074,13 @@ class Plotter:
         self.cursors = [None, None]
         self.draw_cursors()
 
+    def offscreen_cursor(self):
+        """Index of the one cursor that lies outside the visible X range (the other is inside), else None."""
+        lo, hi = sorted(self.ax.get_xlim())
+        out = [k for k, x in enumerate(self.cursors) if x is not None and not (lo <= x <= hi)]
+        inside = [k for k, x in enumerate(self.cursors) if x is not None and lo <= x <= hi]
+        return out[0] if len(out) == 1 and inside else None
+
     def nearest_cursor(self, px):
         """(index, distance in pixels) of the cursor closest to screen x, or None."""
         best = None
@@ -2669,8 +2677,9 @@ def run_gui(path=None):
                         self._drag = 0
                     elif pl.cursors[1] is None:
                         self._drag = 1
-                    else:
-                        self._drag = pl.nearest_cursor(ev.x)[0]
+                    else:                                           # a cursor zoomed out of view is brought back first
+                        off = pl.offscreen_cursor()
+                        self._drag = off if off is not None else pl.nearest_cursor(ev.x)[0]
                     self._move_cursor(ev)
                     return
                 if ev.button == 1:                                   # left button right on a cursor line: drag it

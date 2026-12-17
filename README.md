@@ -24,6 +24,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Math window (expressions on results, e.g. `db(V(ot)/V(oi))`, `integ(I(C1))`)
 - Left drag on a graph: dashed zoom rectangle (click without drag = marker; toolbar Back/Home undo the zoom)
 - Starting the drag exactly on a cursor line moves the cursor; Shift+drag zooms there. Selected signals always stay in the variable list, even when the filter hides them
+- Right click brings back a cursor that is outside the zoomed view (the off-screen one moves first)
 - Math filters: `median`, `hampel` (spike removal), `savgol`, `gauss`, `lpf` / `hpf`; polynomial fit (`polyfit`, `logfit`) with a Fit panel showing the equation, R2 and slope per decade
 - Y min / Y max boxes for the XY graphs, automatic S11 / S21 Math variables on open (AUTO_MATH), Eye / TDECQ button (needs eye_view.py)
 - Eye / TDECQ window: `eye_view.py`, `eye_tdecq.py`, `tdecq.py` (keep the three next to `rf_viewer.py`; the TDECQ calculation needs the Python that comes with Keysight ADS, the eye diagrams do not)
