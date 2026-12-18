@@ -89,7 +89,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-17 e"      # raise on every change; shown in the window title
+VERSION = "2026-12-18 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -2569,15 +2569,32 @@ def run_gui(path=None):
             self._auto_view = self._view_state()
 
         def capture_view(self):
-            """The current zoomed view, or None when the user did not zoom (the view is still the automatic one)."""
+            """The current zoomed view, or None when the user did not zoom (the view is still the automatic one).
+            Works when the number of axes changed (a twin axis appeared / disappeared) and when the figure is
+            empty (all signals removed): the last zoom is then kept for the next plot."""
             cur, auto = self._view_state(), getattr(self, "_auto_view", None)
-            if not cur or auto is None or len(cur) != len(auto):
+            if not cur:
+                return getattr(self, "_last_zoom", None)
+            if auto is None:
                 return None
-            same = all(np.allclose(c[3] + c[4], a[3] + a[4], rtol=1e-9, atol=0) for c, a in zip(cur, auto))
-            return None if same else cur
+            ne = lambda p, q: not np.allclose(p, q, rtol=1e-9, atol=0)
+            pool = {}
+            for t in auto:
+                pool.setdefault(t[0], []).append(t)
+            zoomed = ne(cur[0][3], auto[0][3]) if auto else False          # X is shared by the stacked graphs
+            for c in cur:
+                items = pool.get(c[0])
+                if items:
+                    t = items.pop(0)
+                    zoomed = zoomed or ne(c[3] + c[4], t[3] + t[4])
+            if zoomed:
+                self._last_zoom = cur
+                return cur
+            self._last_zoom = None
+            return None
 
         def restore_view(self, saved, keep_y=True):
-            """Re-apply a captured view to the axes of the new plot that match (same Y label, same scales)."""
+            """Re-apply a captured view: Y per axis with the same Y label and scale, X on every axis (it is shared)."""
             if not saved:
                 return
             pool = {}
@@ -2585,12 +2602,13 @@ def run_gui(path=None):
                 pool.setdefault(lab, []).append((xs, ys, xl, yl))
             for a in self.fig.axes:
                 items = pool.get(a.get_ylabel())
-                if not items:
-                    continue
-                xs, ys, xl, yl = items.pop(0)
+                if items:
+                    xs, ys, xl, yl = items.pop(0)
+                else:
+                    xs, ys, xl, yl = saved[0][1], None, saved[0][3], None
                 if xs == a.get_xscale():
                     a.set_xlim(xl)
-                if keep_y and ys == a.get_yscale():
+                if keep_y and ys is not None and ys == a.get_yscale():
                     a.set_ylim(yl)
             self.canvas.draw_idle()
             self.toolbar.push_current()                  # Back returns to the full view, Home too
