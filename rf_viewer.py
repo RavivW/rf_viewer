@@ -51,6 +51,10 @@ Math (button under the variable list): new variables from expressions, e.g.  V(o
     Fits: polyfit(y,order[,x1,x2]) and logfit(...) (against log10 x).  The Math window also has a "Polynomial fit"
     panel: order, X range ("Use visible X range"), "Show coefficients" (equation, R2, slope; per decade for log X),
     "Add fit curve" and "Add residual".
+Rise / fall time: Math functions rise(y[,lo,hi,low,high,x1,x2]) and fall(...) (10-90 % by default, 0.2/0.8 or 20/80 for
+    20-80 %), overshoot(y), undershoot(y), lowlevel(y), highlevel(y); the 0 % and 100 % levels are found from the
+    time-weighted histogram of the signal (overshoot / ringing do not move them) or typed / taken from cursors A and B
+    in the "Rise / fall time" panel of the Math window, which lists every edge and can mark them on the graph.
 Y min / Y max (top right): fixed Y limits of the XY graphs (the dB graphs when there are any); empty = automatic.
 AUTO_MATH: when a file is opened, S11_<in> = 2*V(in)-1 is added for every node "in", "in2" ...  and S21_<popt> for the
     nodes in AUTO_S21 (the S21 equation of the schematic); they appear in the variable list like any Math variable.
@@ -89,7 +93,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-18 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-18 b"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -935,6 +939,158 @@ def fit_report(x, y, order=1, x1=None, x2=None, logx=False, prefix=""):
     return "\n".join(lines)
 
 
+def _frac(v, default):
+    """10 or 0.1 -> 0.1 (a value above 1 is a percentage)."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    return v / 100.0 if v > 1.0 else v
+
+
+def edge_levels(x, y):
+    """(low, high) logic levels of a signal: the two most visited values, weighted by TIME (so the adaptive time
+    steps of a simulator do not matter).  The range is split in two halves and the fullest histogram bin of each half
+    is taken (IEEE 181 histogram method): overshoot, undershoot and ringing do not move the levels."""
+    x, y = np.asarray(x, float), np.real(np.asarray(y))
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    if len(y) < 3:
+        raise ValueError("Too few points")
+    w = np.gradient(x) if len(x) > 2 else np.ones(len(x))
+    w = np.abs(w)
+    lo, hi = float(y.min()), float(y.max())
+    if hi - lo <= 0:
+        raise ValueError("The signal is constant: no edge to measure")
+    nb = 100
+    h, ed = np.histogram(y, bins=nb, range=(lo, hi), weights=w)
+    c = (ed[:-1] + ed[1:]) / 2
+    mid = (lo + hi) / 2
+    out = []
+    for sel in (c < mid, c >= mid):
+        if not sel.any() or h[sel].max() <= 0:
+            raise ValueError("Cannot find two signal levels")
+        k = int(np.argmax(np.where(sel, h, -1)))
+        near = (y >= ed[k] - (hi - lo) / nb) & (y <= ed[k + 1] + (hi - lo) / nb)       # median of the plateau samples
+        out.append(float(np.median(y[near])) if near.any() else float(c[k]))
+    if out[1] - out[0] < 0.1 * (hi - lo):
+        raise ValueError("The two levels are too close: type the levels by hand or place cursors")
+    return out[0], out[1]
+
+
+def _cross(x, y, i, lvl):
+    """x where the straight line between samples i and i+1 crosses lvl."""
+    y0, y1 = y[i], y[i + 1]
+    return x[i] if y1 == y0 else x[i] + (lvl - y0) * (x[i + 1] - x[i]) / (y1 - y0)
+
+
+def edge_analysis(x, y, p_lo=0.1, p_hi=0.9, low=None, high=None, x1=None, x2=None):
+    """Rise / fall times (p_lo ... p_hi of the swing between the two levels), overshoot and undershoot.
+    low / high = the 0 % and 100 % levels (None: found automatically).  x1 / x2 limit the measured X range.
+    -> dict: low, high, rises, falls (lists of (t_lo, t_hi, dt)), over, under (% of the swing, per edge)."""
+    x, y = np.asarray(x, float), np.real(np.asarray(y))
+    ok = np.isfinite(x) & np.isfinite(y)
+    if x1 is not None:
+        ok &= x >= x1
+    if x2 is not None:
+        ok &= x <= x2
+    x, y = x[ok], y[ok]
+    if len(x) < 3:
+        raise ValueError("Too few points in the X range")
+    if low is None or high is None:
+        a, b = edge_levels(x, y)
+        low, high = a if low is None else low, b if high is None else high
+    if high == low:
+        raise ValueError("The 0 % and 100 % levels are equal")
+    swing = high - low
+    sgn = 1.0 if swing > 0 else -1.0
+    t_lo, t_hi = low + p_lo * swing, low + p_hi * swing
+    z = (y - low) / swing                                  # 0 .. 1 whatever the polarity of the levels
+    zone = np.where(z <= p_lo, 0, np.where(z >= p_hi, 1, -1))
+    rises, falls, spans = [], [], []
+    last_i, last_z = None, None
+    for i, zn in enumerate(zone):
+        if zn < 0:
+            continue
+        if last_z is not None and zn != last_z:
+            seg = slice(last_i, i + 1)
+            xs, zs = x[seg], z[seg]
+            if zn == 1:                                    # rising: last time below p_lo ... first time at p_hi
+                ta = _cross(x, y, last_i, t_lo)
+                tb = _cross(x, y, i - 1, t_hi)
+                rises.append((ta, tb, tb - ta))
+            else:                                          # falling
+                ta = _cross(x, y, last_i, t_hi)
+                tb = _cross(x, y, i - 1, t_lo)
+                falls.append((ta, tb, tb - ta))
+            spans.append((i, zn))
+        last_i, last_z = i, zn
+    over, under = [], []
+    for k, (i, zn) in enumerate(spans):
+        j = spans[k + 1][0] if k + 1 < len(spans) else len(z)
+        zz = z[i:j]
+        if len(zz) == 0:
+            continue
+        if zn == 1:
+            over.append(100.0 * max(0.0, float(zz.max()) - 1.0))
+        else:
+            under.append(100.0 * max(0.0, -float(zz.min())))
+    return {"low": low, "high": high, "rises": rises, "falls": falls, "over": over, "under": under,
+            "t_lo": t_lo, "t_hi": t_hi, "sgn": sgn}
+
+
+def edge_report(res, p_lo, p_hi, unit="s", prefix=""):
+    """Text of an edge_analysis() result."""
+    f = EngFormatter(unit=unit, places=4, sep=" ")
+    g = EngFormatter(unit="", places=4, sep="")
+    head = f"{prefix}  " if prefix else ""
+    lines = [f"{head}0 % = {g(res['low'])}   100 % = {g(res['high'])}   swing = {g(res['high'] - res['low'])}   "
+             f"{p_lo * 100:g} % = {g(res['t_lo'])}   {p_hi * 100:g} % = {g(res['t_hi'])}"]
+    for nm, lst, ov in (("Rise", res["rises"], res["over"]), ("Fall", res["falls"], res["under"])):
+        if not lst:
+            lines.append(f"    {nm}: no edge found")
+        for n, (ta, tb, dt) in enumerate(lst, 1):
+            extra = (f"   {'overshoot' if nm == 'Rise' else 'undershoot'} = {ov[n - 1]:.3g} %" if n - 1 < len(ov) else "")
+            lines.append(f"    {nm} {n}: {f(dt)}   ({f(ta)} ... {f(tb)}){extra}")
+    return "\n".join(lines)
+
+
+def _first_edge(res, key, idx=0):
+    lst = res[key]
+    return lst[idx][2] if len(lst) > idx else float("nan")
+
+
+def _edge_funcs(x):
+    """Math functions rise / fall / overshoot / undershoot / lowlevel / highlevel (a number for every curve)."""
+    def lv(v):
+        return None if v is None or (isinstance(v, float) and not np.isfinite(v)) else float(v)
+
+    def run(y, lo, hi, low, high, x1, x2):
+        return edge_analysis(x, y, _frac(lo, 0.1), _frac(hi, 0.9), lv(low), lv(high),
+                             lv(x1) if lv(x1) is not None and np.isfinite(lv(x1)) else None,
+                             lv(x2) if lv(x2) is not None and np.isfinite(lv(x2)) else None)
+
+    def safe(fn):
+        def w(*a, **k):
+            try:
+                return fn(*a, **k)
+            except ValueError:
+                return float("nan")
+        return w
+    return {
+        "rise": safe(lambda y, lo=0.1, hi=0.9, low=None, high=None, x1=None, x2=None:
+                     _first_edge(run(y, lo, hi, low, high, x1, x2), "rises")),
+        "fall": safe(lambda y, lo=0.1, hi=0.9, low=None, high=None, x1=None, x2=None:
+                     _first_edge(run(y, lo, hi, low, high, x1, x2), "falls")),
+        "overshoot": safe(lambda y, low=None, high=None, x1=None, x2=None:
+                          (run(y, 0.1, 0.9, low, high, x1, x2)["over"] or [float("nan")])[0]),
+        "undershoot": safe(lambda y, low=None, high=None, x1=None, x2=None:
+                           (run(y, 0.1, 0.9, low, high, x1, x2)["under"] or [float("nan")])[0]),
+        "lowlevel": safe(lambda y, x1=None, x2=None: run(y, 0.1, 0.9, None, None, x1, x2)["low"]),
+        "highlevel": safe(lambda y, x1=None, x2=None: run(y, 0.1, 0.9, None, None, x1, x2)["high"]),
+    }
+
+
 def _math_funcs(x):
     def tw_mean(y, power=1):                 # time (x) weighted mean of y**power over the whole sweep
         y = np.real(np.asarray(y, dtype=complex)) ** power if power != 1 else np.real(y)
@@ -974,12 +1130,14 @@ def _math_funcs(x):
         "hpf": lambda y, fc: np.asarray(y) - lowpass_filter(x, y, fc),
         "polyfit": lambda y, order=1, x1=None, x2=None: poly_fit_curve(x, y, order, x1, x2, False),
         "logfit": lambda y, order=1, x1=None, x2=None: poly_fit_curve(x, y, order, x1, x2, True),
+        **_edge_funcs(x),
     }
 
 
 MATH_FUNC_NAMES = ("abs", "db", "db10", "phase", "unwrap", "real", "imag", "conj", "sqrt", "log10", "ln", "exp",
                    "sin", "cos", "atan2", "integ", "deriv", "mean", "rms", "max", "min", "pkpk", "smooth", "norm", "gd",
-                   "median", "hampel", "savgol", "gauss", "lpf", "hpf", "polyfit", "logfit")
+                   "median", "hampel", "savgol", "gauss", "lpf", "hpf", "polyfit", "logfit",
+                   "rise", "fall", "overshoot", "undershoot", "lowlevel", "highlevel")
 
 
 def _compile_expr(data, expr):
@@ -3404,7 +3562,7 @@ def run_gui(path=None):
                 return
             dlg = tk.Toplevel(self.root)
             dlg.title("Math on results")
-            dlg.geometry("780x720")
+            dlg.geometry("780x930")
             dlg.transient(self.root)
             n = 1
             while f"M{n}" in self.data.deps:
@@ -3456,6 +3614,7 @@ def run_gui(path=None):
                         "Filters:  median(y,n) running median (spikes)   hampel(y,n,k) spike remover   savgol(y,n,order)\n"
                         "          gauss(y,sigma)   lpf(y,fc) / hpf(y,fc) first order RC along the X axis (time)\n"
                         "Fits:     polyfit(y,order[,x1,x2])   logfit(y,order[,x1,x2]) (against log10 x);  inf = no limit\n"
+                        "Edges:    rise(y)  fall(y)  (10-90 %; rise(y,20,80) = 20-80 %)   overshoot(y)  undershoot(y)  lowlevel(y)  highlevel(y)\n"
                         "Numbers accept SI suffixes: 1k  2.2meg  10u  4.7n  (m = milli, meg = mega).\n"
                         "Constants: pi  e  j  x (the X axis)  omega (=2*pi*x).   Works on every .step run.")
             ttk.Label(rf, text=help_txt, foreground="gray", justify="left").pack(anchor="w", pady=(10, 0))
@@ -3535,6 +3694,135 @@ def run_gui(path=None):
             ttk.Button(fr2, text="Add fit curve", command=lambda: add_fit(False)).pack(side="left")
             ttk.Button(fr2, text="Add residual (y - fit)", command=lambda: add_fit(True)).pack(side="left", padx=6)
             fit_txt.pack(fill="x", padx=4, pady=(2, 4))
+            # -- rise / fall time ----------------------------------------------------------------
+            edgef = ttk.LabelFrame(dlg, text="Rise / fall time of the expression above  (0 % and 100 % = the two signal levels)")
+            edgef.pack(fill="x", padx=8, pady=(4, 2))
+            pc_v, lowl_v, highl_v = tk.StringVar(value="10 % - 90 %"), tk.StringVar(), tk.StringVar()
+            ex1_v, ex2_v = tk.StringVar(), tk.StringVar()
+            e1 = ttk.Frame(edgef)
+            e1.pack(fill="x", padx=4, pady=(4, 2))
+            ttk.Combobox(e1, textvariable=pc_v, values=["10 % - 90 %", "20 % - 80 %"], state="readonly",
+                         width=11).pack(side="left")
+            ttk.Label(e1, text="  0 % level:").pack(side="left")
+            ttk.Entry(e1, textvariable=lowl_v, width=10).pack(side="left", padx=2)
+            ttk.Label(e1, text="100 % level:").pack(side="left")
+            ttk.Entry(e1, textvariable=highl_v, width=10).pack(side="left", padx=2)
+            e2 = ttk.Frame(edgef)
+            e2.pack(fill="x", padx=4, pady=2)
+            ttk.Label(e2, text="Empty levels = automatic (most visited values; overshoot / ringing ignored).   X from:").pack(side="left")
+            ttk.Entry(e2, textvariable=ex1_v, width=9).pack(side="left", padx=2)
+            ttk.Label(e2, text="to:").pack(side="left")
+            ttk.Entry(e2, textvariable=ex2_v, width=9).pack(side="left", padx=2)
+            e3 = ttk.Frame(edgef)
+            e3.pack(fill="x", padx=4, pady=2)
+            edge_txt = tk.Text(edgef, height=7, wrap="none", font=("TkFixedFont", 9))
+
+            def edge_pcts():
+                lo, hi = (0.2, 0.8) if pc_v.get().startswith("20") else (0.1, 0.9)
+                return lo, hi
+
+            def edge_args():
+                low = parse_level(lowl_v.get()) if lowl_v.get().strip() else None
+                high = parse_level(highl_v.get()) if highl_v.get().strip() else None
+                x1 = parse_level(ex1_v.get()) if ex1_v.get().strip() else None
+                x2 = parse_level(ex2_v.get()) if ex2_v.get().strip() else None
+                return low, high, x1, x2
+
+            def edge_run():
+                if not expr_v.get().strip():
+                    raise ValueError("Type the signal expression first, e.g. V(out)")
+                lo, hi = edge_pcts()
+                low, high, x1, x2 = edge_args()
+                xname, out, _ = evaluate_math(self.data, expr_v.get())
+                unit = "s" if xname.lower() == "time" else ""
+                res = []
+                for t, x, y in out:
+                    try:
+                        res.append((t, x, y, edge_analysis(x, y, lo, hi, low, high, x1, x2)))
+                    except ValueError as e:
+                        res.append((t, x, y, str(e)))
+                return res, lo, hi, unit
+
+            def edge_measure():
+                try:
+                    res, lo, hi, unit = edge_run()
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                err_v.set("")
+                txt = "\n".join((edge_report(r, lo, hi, unit, prefix=f"[{t}]" if t else "") if isinstance(r, dict)
+                                 else f"[{t}]  {r}" if t else r) for t, _, _, r in res)
+                edge_txt.config(state="normal")
+                edge_txt.delete("1.0", "end")
+                edge_txt.insert("1.0", txt)
+
+            def edge_cursor_levels():
+                pl = self.xy.plotter
+                if pl.cursors[0] is None or pl.cursors[1] is None:
+                    err_v.set("Place cursors A and B first (tick Cursors, or right-click the graph): "
+                              "A = on the 0 % level, B = on the 100 % level")
+                    return
+                try:
+                    _, out, _ = evaluate_math(self.data, expr_v.get())
+                    _, x, y = out[0]
+                    o = np.argsort(x)
+                    ya, yb = (float(np.interp(c, np.asarray(x)[o], np.real(np.asarray(y))[o])) for c in pl.cursors)
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                lowl_v.set(f"{ya:.6g}")
+                highl_v.set(f"{yb:.6g}")
+                err_v.set("")
+                edge_measure()
+
+            def edge_visible():
+                try:
+                    lo, hi = sorted(self.xy.plotter.ax.get_xlim())
+                except Exception:
+                    return
+                ex1_v.set(f"{lo:.6g}")
+                ex2_v.set(f"{hi:.6g}")
+
+            def edge_clear():
+                lowl_v.set("")
+                highl_v.set("")
+                ex1_v.set("")
+                ex2_v.set("")
+
+            def edge_mark():
+                try:
+                    res, lo, hi, unit = edge_run()
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                pl = self.xy.plotter
+                ax = pl.ax
+                for a in getattr(self, "_edge_art", []):
+                    try:
+                        a.remove()
+                    except Exception:
+                        pass
+                self._edge_art = art = []
+                xl, yl = ax.get_xlim(), ax.get_ylim()
+                for t, x, y, r in res[:6]:
+                    if not isinstance(r, dict):
+                        continue
+                    for lvl, c in ((r["low"], "#777777"), (r["high"], "#777777"), (r["t_lo"], "#e07000"), (r["t_hi"], "#e07000")):
+                        art.append(ax.axhline(lvl, color=c, lw=0.9, ls=":", zorder=5))
+                    for ta, tb, _ in r["rises"] + r["falls"]:
+                        art.extend(ax.plot([ta, tb], [r["t_lo"], r["t_hi"]] if (ta, tb) in [(q[0], q[1]) for q in r["rises"]]
+                                           else [r["t_hi"], r["t_lo"]], "o", color="#e07000", ms=5, zorder=6))
+                ax.set_xlim(xl)
+                ax.set_ylim(yl)
+                self.xy.canvas.draw_idle()
+                err_v.set("")
+
+            ttk.Button(e3, text="Measure", command=edge_measure).pack(side="left")
+            ttk.Button(e3, text="Levels from cursors A (0 %) / B (100 %)", command=edge_cursor_levels).pack(side="left", padx=6)
+            ttk.Button(e3, text="Use visible X range", command=edge_visible).pack(side="left")
+            ttk.Button(e3, text="Mark on graph", command=edge_mark).pack(side="left", padx=6)
+            ttk.Button(e3, text="Automatic", command=edge_clear).pack(side="left")
+            edge_txt.pack(fill="x", padx=4, pady=(2, 4))
             ttk.Label(dlg, textvariable=err_v, foreground="#c00000", wraplength=720, justify="left").pack(anchor="w", padx=8)
 
             def do_add(close=False, expr=None):
