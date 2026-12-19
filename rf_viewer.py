@@ -51,6 +51,9 @@ Math (button under the variable list): new variables from expressions, e.g.  V(o
     Fits: polyfit(y,order[,x1,x2]) and logfit(...) (against log10 x).  The Math window also has a "Polynomial fit"
     panel: order, X range ("Use visible X range"), "Show coefficients" (equation, R2, slope; per decade for log X),
     "Add fit curve" and "Add residual".
+Home Assistant / sheet CSV files: "entity_id,state,last_changed" history exports (every entity = one curve, drawn as
+    steps; 'unavailable' / 'unknown' are skipped) and tables whose first column is text or a date: with a time of day
+    the X axis is the elapsed time (d hh:mm:ss), with a date only the X axis is the row number.
 Rise / fall time: Math functions rise(y[,lo,hi,low,high,x1,x2]) and fall(...) (10-90 % by default, 0.2/0.8 or 20/80 for
     20-80 %), overshoot(y), undershoot(y), lowlevel(y), highlevel(y); the 0 % and 100 % levels are found from the
     time-weighted histogram of the signal (overshoot / ringing do not move them) or typed / taken from cursors A and B
@@ -93,7 +96,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-18 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-20 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -134,6 +137,9 @@ class QucsData:
         self.suggest = []    # names the file itself suggests to plot (QSPICE "Plot Suggestion")
         self.stepped = False
         self.curves = {}     # optional: name -> [(label, x, y), ...] (stepped files whose steps have their own X)
+        self.time_fmt = None  # "duration" (X = seconds, shown as d hh:mm:ss) | "samples" (X = row number) | None
+        self.xlabel = None    # text for the X axis (overrides the variable name)
+        self.steps = False    # draw as steps (a state that holds its value until the next change)
 
 
 _AUTO_NODE = re.compile(r"^_?(?:n|net|node)?_?\d+\w*$", re.IGNORECASE)
@@ -268,7 +274,138 @@ def _canon(name):
     return "_".join(out), role
 
 
+_TS_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:[.,](\d+))?\s*(Z|[+-]\d\d:?\d\d)?$")
+_DATE_FORMATS = ("%a %b %d %Y", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y", "%Y-%m-%d", "%d.%m.%Y %H:%M:%S",
+                 "%d.%m.%Y %H:%M", "%d.%m.%Y", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y")
+
+
+def _parse_stamp(t):
+    """'2026-10-25T20:00:00.000Z', '2026-10-25 22:00:00', 'Fri Oct 30 2026', '25/10/2026 20:00' -> (epoch seconds, has_time) or None.
+    A stamp without a zone is taken as UTC (only differences matter; a zone is only used for the start label)."""
+    import calendar
+    import datetime as dt
+    t = t.strip().strip('"')
+    m = _TS_RE.match(t)
+    if m:
+        y, mo, d, h, mi, se = (int(g) for g in m.groups()[:6])
+        frac = float("0." + m.group(7)) if m.group(7) else 0.0
+        off = 0
+        z = m.group(8)
+        if z and z != "Z":
+            z = z.replace(":", "")
+            off = (1 if z[0] == "+" else -1) * (int(z[1:3]) * 3600 + int(z[3:5]) * 60)
+        return calendar.timegm((y, mo, d, h, mi, se)) + frac - off, True
+    for fmt in _DATE_FORMATS:
+        try:
+            d = dt.datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+        return float(calendar.timegm(d.timetuple())), ("%H" in fmt)
+    return None
+
+
+def _state_value(t):
+    """Home Assistant state text -> float, or None for 'unavailable', 'unknown', text ..."""
+    t = t.strip()
+    low = t.lower()
+    if low in ("on", "true", "open", "home", "detected"):
+        return 1.0
+    if low in ("off", "false", "closed", "not_home", "clear"):
+        return 0.0
+    try:
+        return float(t.replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _parse_text_csv(path):
+    """CSV files whose first column is text (not numbers):
+    1. Home Assistant history export  entity_id,state,last_changed  (long format, every entity on its own time points);
+    2. a table with a date / time-stamp or label column first, then numeric columns with empty cells (e.g. a sheet
+       that logs one sensor per row).  Time stamps with a time of day -> time axis; date only (or labels) -> row number.
+    Returns QucsData, or None when the file is an ordinary numeric CSV (parse_csv carries on)."""
+    import csv
+    import datetime as dt
+    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        rows = [r for r in csv.reader(f) if r and any(c.strip() for c in r) and not r[0].lstrip().startswith(("#", "%", "!", "//"))]
+    if len(rows) < 3:
+        return None
+    head = [h.strip().strip('"') for h in rows[0]]
+    low = [h.lower() for h in head]
+    body = rows[1:]
+    data = QucsData()
+    data.time_fmt = "duration"
+    if "entity_id" in low and "state" in low and any(k in low for k in ("last_changed", "last_updated", "time")):
+        ie, isv = low.index("entity_id"), low.index("state")
+        it = next(low.index(k) for k in ("last_changed", "last_updated", "time") if k in low)
+        per = {}
+        for r in body:
+            if len(r) <= max(ie, isv, it):
+                continue
+            ts, v = _parse_stamp(r[it]), _state_value(r[isv])
+            if ts is None or v is None:
+                continue                                   # 'unavailable', 'unknown', text states
+            per.setdefault(r[ie].strip(), []).append((ts[0], v))
+        per = {k: sorted(v) for k, v in per.items() if v}
+        if not per:
+            raise ValueError("No numeric states found in this Home Assistant history file.")
+        t0 = min(v[0][0] for v in per.values())
+        for k, v in per.items():
+            a = np.array(v, float)
+            x, y = a[:, 0] - t0, a[:, 1]
+            data.curves[k] = [(k, x, y)]
+            data.deps[k] = (["time"], y)
+        data.indeps["time"] = next(iter(data.curves.values()))[0][1]
+        data.steps = True
+        data.t0 = t0
+        data.xlabel = "time since " + dt.datetime.fromtimestamp(t0).strftime("%Y-%m-%d %H:%M:%S") + "  (d hh:mm:ss, local)"
+        return data
+    # --- table with a text first column
+    n = len(head)
+    body = [r + [""] * (n - len(r)) for r in body if len(r) >= 2]
+    first = [r[0].strip() for r in body]
+    if not first or sum(_is_num(t) for t in first if t) > 0.5 * len(first):
+        return None
+    cols = []
+    for j in range(1, n):
+        vals = [(i, _state_value(r[j])) for i, r in enumerate(body) if r[j].strip() != ""]
+        vals = [(i, v) for i, v in vals if v is not None]
+        if vals:
+            cols.append((head[j] or f"col{j + 1}", vals))
+    if not cols:
+        return None
+    stamps = [_parse_stamp(t) for t in first]
+    ok = all(s is not None for s in stamps)
+    dates = [s[0] for s in stamps] if ok else []
+    if ok and any(s[1] for s in stamps) and len(set(dates)) > 0.5 * len(dates):
+        t0 = dates[0]
+        for nm, vals in cols:
+            idx = np.array([i for i, _ in vals])
+            x, y = np.array(dates)[idx] - t0, np.array([v for _, v in vals], float)
+            data.curves[nm] = [(nm, x, y)]
+            data.deps[nm] = (["time"], y)
+        data.indeps["time"] = next(iter(data.curves.values()))[0][1]
+        data.xlabel = "time since " + dt.datetime.fromtimestamp(t0).strftime("%Y-%m-%d %H:%M:%S") + "  (d hh:mm:ss, local)"
+        return data
+    data.time_fmt = "samples"                              # no usable time of day: the row number is the X axis
+    for nm, vals in cols:
+        x, y = np.array([i + 1 for i, _ in vals], float), np.array([v for _, v in vals], float)
+        data.curves[nm] = [(nm, x, y)]
+        data.deps[nm] = (["time"], y)
+    data.indeps["time"] = next(iter(data.curves.values()))[0][1]
+    days, seen = [], {}
+    for t in first:
+        seen[t] = seen.get(t, 0) + 1
+    if len(seen) <= 6:
+        days = [f"{k}: {v} rows" for k, v in seen.items()]
+    data.xlabel = "row number" + (f"  ({'; '.join(days)}; the file has no time of day)" if days else "")
+    return data
+
+
 def parse_csv(path, x_unit="Auto"):
+    special = _parse_text_csv(path)
+    if special is not None:
+        return special
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         lines = [ln.rstrip("\r\n") for ln in f]
     comments, body = [], []
@@ -1815,6 +1952,41 @@ def x_unit_for(xname):
     return "Hz" if "freq" in low else ("s" if low == "time" else "")
 
 
+class DurationFormatter(EngFormatter):
+    """Seconds -> '1d 02:30', '03:15:20', '12.5 s' (ticks and cursor read-outs of long Home-Assistant style logs)."""
+
+    def __init__(self):
+        super().__init__(unit="")
+
+    def __call__(self, v, pos=None):
+        sg, a = ("-" if v < 0 else ""), abs(float(v))
+        if a < 60:
+            return f"{sg}{a:.4g} s" if a else "0"
+        d, r = divmod(int(round(a)), 86400)
+        h, r = divmod(r, 3600)
+        m, s = divmod(r, 60)
+        hms = f"{h:02d}:{m:02d}" + (f":{s:02d}" if s else "")
+        return f"{sg}{d}d {hms}" if d else f"{sg}{hms}"
+
+
+class TimeLocator(Locator):
+    """Ticks at round durations (seconds, minutes, hours, days) whatever the span."""
+    STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200,
+             86400, 172800, 432000, 604800, 1209600, 2592000)
+
+    def __call__(self):
+        return self.tick_values(*self.axis.get_view_interval())
+
+    def tick_values(self, vmin, vmax):
+        if vmax < vmin:
+            vmin, vmax = vmax, vmin
+        span = vmax - vmin
+        if span <= 0:
+            return np.array([vmin])
+        step = next((s for s in self.STEPS if span / s <= 9), self.STEPS[-1])
+        return np.arange(np.ceil(vmin / step) * step, vmax + step * 0.5, step)
+
+
 # --------------------------------------------------------------------------- XY plotting
 class EngLogLocator(Locator):
     """Log-axis ticks on engineering steps: every 10^3 (... n, u, m, 1, k, M, G ...) when the view spans
@@ -2125,7 +2297,8 @@ class Plotter:
             for label, x, y in curves:
                 yt = np.real(y)
                 col = f"C{colors.setdefault(label, len(colors)) % 10}"
-                tgt.plot(x, yt, label=label, linewidth=1.4, color=col)
+                tgt.plot(x, yt, label=label, linewidth=1.4, color=col,
+                         drawstyle="steps-post" if getattr(data, "steps", False) else "default")
                 self.curves.append((label, x, yt, tgt))
             if stacked:
                 ax.set_ylabel(nm)
@@ -2146,12 +2319,19 @@ class Plotter:
             for i, a in enumerate(axes):
                 nn = [names[i]] if stacked else list(names)
                 ks = {kinds[n] for n in nn}
-                if any(n in data.custom for n in nn):
-                    ks = set()                       # math results: unit unknown
+                if any(n in data.custom for n in nn) or getattr(data, "time_fmt", None):
+                    ks = set()                       # math results / Home Assistant data: unit unknown
                 self._eng_y(a, "A" if ks == {"current"} else "V" if ks == {"voltage"} else "", False)
-        self.xfmt = EngFormatter(unit=x_unit_for(xname))
+        tf = getattr(data, "time_fmt", None)
+        if tf == "duration":
+            self.xfmt = DurationFormatter()
+            axes[0].xaxis.set_major_locator(TimeLocator())
+        elif tf == "samples":
+            self.xfmt = EngFormatter(unit="")
+        else:
+            self.xfmt = EngFormatter(unit=x_unit_for(xname))
         axes[0].xaxis.set_major_formatter(self.xfmt)
-        axes[-1].set_xlabel(xname or "")
+        axes[-1].set_xlabel(getattr(data, "xlabel", None) or xname or "")
         for ax in axes:
             ax.grid(grid, which="both", alpha=0.4)
         if self.curves and not stacked:
