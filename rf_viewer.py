@@ -54,6 +54,9 @@ Math (button under the variable list): new variables from expressions, e.g.  V(o
 Home Assistant / sheet CSV files: "entity_id,state,last_changed" history exports (every entity = one curve, drawn as
     steps; 'unavailable' / 'unknown' are skipped) and tables whose first column is text or a date: with a time of day
     the X axis is the elapsed time (d hh:mm:ss), with a date only the X axis is the row number.
+Noise (QSPICE): the input-referred current noise I(INOISE_SPECTRUM) gets "[rtHz]" (A/sqrt(Hz)) and "[cum rms]" too; GAIN_ohm =
+    V(onoise) / I(inoise) is added automatically.  "Noise contributors..." (under the variable list) ranks every resistor /
+    transistor by its share of the output (or input-referred) noise, as spectral density at one frequency or rms in a band.
 Rise / fall time: Math functions rise(y[,lo,hi,low,high,x1,x2]) and fall(...) (10-90 % by default, 0.2/0.8 or 20/80 for
     20-80 %), overshoot(y), undershoot(y), lowlevel(y), highlevel(y); the 0 % and 100 % levels are found from the
     time-weighted histogram of the signal (overshoot / ringing do not move them) or typed / taken from cursors A and B
@@ -96,7 +99,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-20 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-24 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -813,7 +816,7 @@ def parse_qraw(path, copy=False):
     k = raw.find(b"Binary:")
     if k < 0:
         raise ValueError("Not a binary QSPICE .qraw file (no 'Binary:' marker found)")
-    head = raw[:k].decode("latin-1")
+    head = raw[:k].decode("latin-1").replace("\x95", "\u2022")      # QSPICE hierarchy separator (cp1252 bullet)
     body = raw[k + len("Binary:"):]
     if body[:2] == b"\r\n":
         body = body[2:]
@@ -1429,6 +1432,7 @@ def add_auto_math(data):
             return
         try:
             add_math(data, name, expr, "Auto")
+            data.curves[name] = [(name, x, y) for _, x, y in data.curves[name]]     # no [rtHz] tag inherited from the operands
             added.append((name, expr, "Auto"))
         except Exception:
             pass
@@ -1445,6 +1449,11 @@ def add_auto_math(data):
         vo = _find_voltage(data, node)
         if vo:
             put(f"S21_{node}", f"2*{vo}*{factor}")
+    # noise files: transimpedance gain  V(onoise) / I(inoise)  in ohm (input-referred current noise vs output noise)
+    vo = next((n for n in data.deps if re.fullmatch(r"V\(onoise(?:_spectrum)?\) \[rtHz\]", n, re.I)), None)
+    ii = next((n for n in data.deps if re.fullmatch(r"I\((?:i|o)noise(?:_spectrum)?\) \[rtHz\]", n, re.I)), None)
+    if vo and ii:
+        put("GAIN_ohm", f"{vo} / {ii}")
     return added
 
 
@@ -1807,12 +1816,37 @@ def measure(x, y, x0, x1):
     return out
 
 
+NOISE_TOTALS = ("v(onoise_spectrum)", "v(onoise)")
+
+
+def noise_contributors(data, include_parts=False):
+    """Names of the noise sources of a QSPICE .noise run: every V(onoise_<device>) density except the total and
+    (unless include_parts) the parts of a device such as q1.rc / q1.ib (they are already inside the device total).
+    -> (total name or None, [names])"""
+    total = next((n for n in data.deps if n.lower() in NOISE_TOTALS), None)
+    out = []
+    for n in data.deps:
+        if "[" in n or n == total or not n.lower().startswith("v(onoise_") or n.lower() in NOISE_TOTALS:
+            continue
+        comp = n[len("V(onoise_"):-1]
+        if not include_parts and re.search(r"\.[A-Za-z0-9]+$", comp):
+            continue
+        out.append(n)
+    return total, out
+
+
+def noise_label(name):
+    """V(onoise_r5\x95x_e_n\x95x1) -> 'r5  @ x_e_n @ x1'  (device, then the subcircuit instances it sits in)."""
+    comp = name[len("V(onoise_"):-1]
+    return re.sub(r"\s*[\x95\u2022]\s*", " @ ", comp)
+
+
 def is_density(label, extra=()):
     """Noise spectral density curves in V^2/Hz, e.g. QSPICE 'V(onoise_spectrum)' (a step tag is allowed)."""
     base, _, tag = label.partition(" [")
     if tag.startswith(("rtHz", "cum rms")):
         return False
-    return base in extra or base.lower().startswith(("v(onoise", "v(inoise"))
+    return base in extra or base.lower().startswith(("v(onoise", "v(inoise", "i(inoise", "i(onoise"))
 
 
 def band_integral(x, y, x0, x1):
@@ -2458,7 +2492,8 @@ class Plotter:
             band = ""
             if is_density(label, self.density) and xa is not None and xb is not None:
                 q = band_integral(x, y, xa, xb)
-                band = "-" if q is None else EngFormatter(unit="V", places=4, sep="")(np.sqrt(max(q, 0.0)))
+                band = "-" if q is None else EngFormatter(unit="A" if label.lower().startswith("i(") else "V",
+                                                          places=4, sep="")(np.sqrt(max(q, 0.0)))
             rows.append((i, (label,) + tuple("-" if t is None else self.fmt_y(ax, t) for t in (v[0], v[1], d)) + (band,)))
         return head, rows
 
@@ -3296,6 +3331,9 @@ def run_gui(path=None):
             bf2.pack(side="bottom", fill="x", pady=(3, 0))
             ttk.Button(bf2, text="Math...", command=self.open_math).pack(side="left", expand=True, fill="x")
             ttk.Button(bf2, text="Remove math", command=self.remove_selected_math).pack(side="left", expand=True, fill="x")
+            bf2n = ttk.Frame(left)
+            bf2n.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf2n, text="Noise contributors...", command=self.open_noise).pack(side="left", expand=True, fill="x")
             bf3 = ttk.Frame(left)
             bf3.pack(side="bottom", fill="x", pady=(3, 0))
             ttk.Button(bf3, text="Port loads (R, L, C)...", command=self.open_loads).pack(side="left", expand=True, fill="x")
@@ -3735,6 +3773,150 @@ def run_gui(path=None):
             ttk.Button(bt, text="Apply", command=do_apply).pack(side="left")
             ttk.Button(bt, text="Apply and close", command=lambda: do_apply(True)).pack(side="left", padx=6)
             ttk.Button(bt, text="Close", command=dlg.destroy).pack(side="right")
+
+        def open_noise(self):
+            """Noise contributors: every resistor / transistor of a QSPICE .noise run ranked by its share of the output noise."""
+            if not self.data:
+                messagebox.showinfo("Noise contributors", "Open a QSPICE .noise results file first.")
+                return
+            tot_name, _ = noise_contributors(self.data)
+            if not tot_name:
+                messagebox.showinfo("Noise contributors", "This file has no V(onoise_spectrum) / V(onoise) with per-device "
+                                    "noise (.noise run with the device contributions saved).")
+                return
+            d = self.data
+            gain_ok = "GAIN_ohm" in d.deps
+            dlg = tk.Toplevel(self.root)
+            dlg.title("Noise contributors - " + os.path.basename(self.path or ""))
+            dlg.geometry("900x640")
+            mode_v, f_v, a_v, b_v = tk.StringVar(value="band"), tk.StringVar(), tk.StringVar(), tk.StringVar()
+            inp_v, parts_v, err_v = tk.BooleanVar(value=False), tk.BooleanVar(value=False), tk.StringVar()
+            xs = np.asarray(build_series(d, tot_name)[1][0][1], float)
+            r1 = ttk.Frame(dlg)
+            r1.pack(fill="x", padx=8, pady=(8, 2))
+            ttk.Radiobutton(r1, text="Integrated rms between", variable=mode_v, value="band").pack(side="left")
+            ttk.Entry(r1, textvariable=a_v, width=9).pack(side="left", padx=2)
+            ttk.Label(r1, text="and").pack(side="left")
+            ttk.Entry(r1, textvariable=b_v, width=9).pack(side="left", padx=2)
+            ttk.Label(r1, text="Hz     ").pack(side="left")
+            ttk.Radiobutton(r1, text="Spectral density at", variable=mode_v, value="f").pack(side="left")
+            ttk.Entry(r1, textvariable=f_v, width=9).pack(side="left", padx=2)
+            ttk.Label(r1, text="Hz").pack(side="left")
+            r2 = ttk.Frame(dlg)
+            r2.pack(fill="x", padx=8, pady=2)
+            cb = ttk.Checkbutton(r2, text="Referred to the input (divide by GAIN_ohm)", variable=inp_v)
+            cb.pack(side="left")
+            if not gain_ok:
+                cb.state(["disabled"])
+            ttk.Checkbutton(r2, text="Show device parts (rc, rb, ic, ib, 1/f ...)", variable=parts_v).pack(side="left", padx=12)
+            tree_fr = ttk.Frame(dlg)
+            tree_fr.pack(fill="both", expand=True, padx=8, pady=4)
+            cols = ("n", "who", "val", "share", "cum")
+            tv = ttk.Treeview(tree_fr, columns=cols, show="headings", selectmode="extended")
+            for c, t, w in (("n", "#", 40), ("who", "Contributor (device @ subcircuit)", 330), ("val", "Value", 130),
+                            ("share", "Share of power", 110), ("cum", "Cumulative", 100)):
+                tv.heading(c, text=t)
+                tv.column(c, width=w, anchor="w" if c == "who" else "e")
+            sb = ttk.Scrollbar(tree_fr, orient="vertical", command=tv.yview)
+            tv.configure(yscrollcommand=sb.set)
+            tv.pack(side="left", fill="both", expand=True)
+            sb.pack(side="left", fill="y")
+            info_v = tk.StringVar()
+            ttk.Label(dlg, textvariable=info_v, justify="left").pack(anchor="w", padx=8)
+            ttk.Label(dlg, textvariable=err_v, foreground="#c00000").pack(anchor="w", padx=8)
+            rows_names = {}
+
+            def interp(name, x):
+                _, cv = build_series(d, name)
+                xx, yy = np.asarray(cv[0][1], float), np.real(np.asarray(cv[0][2]))
+                return np.interp(x, xx, yy)
+
+            def calc():
+                try:
+                    mode = mode_v.get()
+                    inp = inp_v.get() and gain_ok
+                    g2 = np.maximum(np.abs(interp("GAIN_ohm", xs)), 1e-30) ** 2 if inp else 1.0
+                    if mode == "band":
+                        lo = parse_level(a_v.get()) if a_v.get().strip() else xs[0]
+                        hi = parse_level(b_v.get()) if b_v.get().strip() else xs[-1]
+                        lo, hi = max(min(lo, hi), xs[0]), min(max(lo, hi), xs[-1])
+                        if lo >= hi:
+                            raise ValueError("The band is outside the simulated range")
+                    else:
+                        fx = parse_level(f_v.get())
+                        if not (xs[0] <= fx <= xs[-1]):
+                            raise ValueError(f"f must be between {xs[0]:g} and {xs[-1]:g} Hz")
+                except Exception as e:
+                    err_v.set(str(e))
+                    return
+                err_v.set("")
+                _, names = noise_contributors(d, parts_v.get())
+                tot_y = np.asarray(build_series(d, tot_name)[1][0][2], float).real / g2
+
+                def meas(y):
+                    y = np.asarray(y, float) / g2
+                    if mode == "band":
+                        q = band_integral(xs, y, lo, hi)
+                        return float(q or 0.0)
+                    return float(np.interp(fx, xs, y if np.ndim(y) else np.full(len(xs), y)))
+                vals = [(n, meas(build_series(d, n)[1][0][2])) for n in names]
+                total = meas(build_series(d, tot_name)[1][0][2])
+                vals.sort(key=lambda t: -t[1])
+                unit = "A" if inp else "V"
+                f1 = EngFormatter(unit=unit if mode == "band" else unit + "/√Hz", places=4, sep=" ")
+                tv.delete(*tv.get_children())
+                rows_names.clear()
+                cum = 0.0
+                s_sum = sum(v for _, v in vals) or 1.0
+                for k, (n, v) in enumerate(vals, 1):
+                    cum += v
+                    iid = tv.insert("", "end", values=(k, noise_label(n), f1(np.sqrt(max(v, 0.0))),
+                                                       f"{100 * v / s_sum:.2f} %", f"{100 * cum / s_sum:.1f} %"))
+                    rows_names[iid] = n
+                where = (f"{xs[0] if mode == 'band' and not a_v.get().strip() else lo:g} ... {hi:g} Hz" if mode == "band"
+                         else f"{fx:g} Hz")
+                chk = 100 * (s_sum - total) / total if total else 0.0
+                info_v.set(f"Total {'input-referred ' if inp else 'output '}noise ({where}) = "
+                           f"{f1(np.sqrt(max(total, 0.0)))}     sum of the contributors differs from it by {chk:+.3g} %\n"
+                           "Share = power share (the contributions add as squares).  Select rows and press "
+                           "'Plot selected' to see their spectra.")
+
+            def plot_selected():
+                names = [rows_names[i] + " [rtHz]" for i in tv.selection() if i in rows_names]
+                names = [n for n in names if n in d.deps]
+                if not names:
+                    err_v.set("Select one or more rows first")
+                    return
+                self.sel = set(names)
+                self._fill_list()
+                self.on_select()
+
+            def copy_table():
+                lines = ["\t".join(tv.heading(c)["text"] for c in cols)]
+                lines += ["\t".join(str(x) for x in tv.item(i)["values"]) for i in tv.get_children()]
+                dlg.clipboard_clear()
+                dlg.clipboard_append("\n".join(lines))
+
+            def from_cursors():
+                pl = self.xy.plotter
+                ca, cb_ = pl.cursors
+                if ca is None or cb_ is None:
+                    err_v.set("Place cursors A and B first (tick Cursors, or right-click the graph)")
+                    return
+                a_v.set(f"{min(ca, cb_):.6g}")
+                b_v.set(f"{max(ca, cb_):.6g}")
+                f_v.set(f"{ca:.6g}")
+                calc()
+
+            bt = ttk.Frame(dlg)
+            bt.pack(fill="x", padx=8, pady=8)
+            ttk.Button(bt, text="Calculate", command=calc).pack(side="left")
+            ttk.Button(bt, text="Band / f from cursors A, B", command=from_cursors).pack(side="left", padx=6)
+            ttk.Button(bt, text="Plot selected", command=plot_selected).pack(side="left")
+            ttk.Button(bt, text="Copy table", command=copy_table).pack(side="left", padx=6)
+            ttk.Button(bt, text="Close", command=dlg.destroy).pack(side="right")
+            f_v.set("1M")
+            calc()
 
         def open_math(self):
             if not self.data:

@@ -27,6 +27,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Right click brings back a cursor that is outside the zoomed view (the off-screen one moves first)
 - The zoom is kept when signals are added or removed, on Reload, and when options change; a new file or switching between AC and TRAN starts unzoomed (toolbar Home = full view)
 - Home Assistant CSV: "entity_id,state,last_changed" history exports and sheet tables with a text / date first column open now (time axis d hh:mm:ss, or row number when the file has only a date)
+- QSPICE noise: I(INOISE_SPECTRUM) gets [rtHz] and [cum rms]; GAIN_ohm = V(onoise)/I(inoise) is added automatically; "Noise contributors..." ranks every resistor / transistor (density at f or rms in a band, optionally input-referred)
 - Rise / fall time (Math): functions rise, fall, overshoot, undershoot, lowlevel, highlevel and a "Rise / fall time" panel (10-90 % or 20-80 %); the 0 % and 100 % levels are automatic (time-weighted histogram, overshoot ignored) or typed / taken from cursors A and B
 - Math filters: `median`, `hampel` (spike removal), `savgol`, `gauss`, `lpf` / `hpf`; polynomial fit (`polyfit`, `logfit`) with a Fit panel showing the equation, R2 and slope per decade
 - Y min / Y max boxes for the XY graphs, automatic S11 / S21 Math variables on open (AUTO_MATH), Eye / TDECQ button (needs eye_view.py)
