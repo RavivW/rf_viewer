@@ -848,6 +848,10 @@ def parse_qraw(path, copy=False):
     a = np.frombuffer(body, dtype=dt, count=n)
     cols = ([a["x"]] + [a[f"v{i}"] for i in range(nv - 1)]) if cplx else [a[f"v{i}"] for i in range(nv)]
     cols = _drop_unwritten([np.array(c) for c in cols], path, n, npts, len(body))
+    if n == 1 and "operating" in plotname.lower():            # .qopraw / .op: one value per variable, nothing to plot
+        data = QucsData()
+        data.op = [(nm, float(np.real(cols[i][0])), t) for i, (nm, t) in enumerate(vars_)]
+        return data
     xname = vars_[0][0]
     names = {nm.lower(): i for i, (nm, _) in enumerate(vars_)}
 
