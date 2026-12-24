@@ -103,7 +103,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-25 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-25 c"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -939,7 +939,7 @@ import ast
 
 _SI = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "K": 1e3,
        "meg": 1e6, "G": 1e9, "T": 1e12}
-_NUM_SI = re.compile(r"(?<![\w.])((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|[fpnuµmkKGT])(?![\w])")
+_NUM_SI = re.compile(r"(?<![\w.])((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)((?i:meg)|[fpnuµmkKGT])(?![\w])")
 _ALLOWED_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Constant, ast.Load,
                   ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv, ast.UAdd, ast.USub)
 
@@ -1305,7 +1305,8 @@ def _compile_expr(data, expr):
             mapping[ph] = real
             return ph
         text = rx.sub(sub, text)
-    text = _NUM_SI.sub(lambda m: repr(float(m.group(1)) * _SI[m.group(2)]), text)
+    text = re.sub(r"(?<![\w.])[A-Za-z_]\w*", lambda m: m.group(0).lower(), text)    # DB(), PI, X, FREQ, OMEGA ... any case
+    text = _NUM_SI.sub(lambda m: repr(float(m.group(1)) * _SI["meg" if m.group(2).lower() == "meg" else m.group(2)]), text)
     text = text.replace("^", "**")
     try:
         tree = ast.parse(text, mode="eval")
