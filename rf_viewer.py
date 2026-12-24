@@ -57,6 +57,9 @@ Home Assistant / sheet CSV files: "entity_id,state,last_changed" history exports
 Noise (QSPICE): the input-referred current noise I(INOISE_SPECTRUM) gets "[rtHz]" (A/sqrt(Hz)) and "[cum rms]" too; GAIN_ohm =
     V(onoise) / I(inoise) is added automatically.  "Noise contributors..." (under the variable list) ranks every resistor /
     transistor by its share of the output (or input-referred) noise, as spectral density at one frequency or rms in a band.
+Math variables follow the circuit: define them on the AC file and they are there when you open the NOISE or TRAN file
+    of the same schematic (the "Title:" line decides; an expression that does not fit the new analysis is skipped and
+    comes back with the file it fits).  "Remove math" removes it from all of them.
 Rise / fall time: Math functions rise(y[,lo,hi,low,high,x1,x2]) and fall(...) (10-90 % by default, 0.2/0.8 or 20/80 for
     20-80 %), overshoot(y), undershoot(y), lowlevel(y), highlevel(y); the 0 % and 100 % levels are found from the
     time-weighted histogram of the signal (overshoot / ringing do not move them) or typed / taken from cursors A and B
@@ -99,7 +102,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-24 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-25 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -1424,6 +1427,23 @@ def _find_var(data, base):
 def _find_voltage(data, node):
     """Variable name of V(node) in the file, e.g. 'ac.v(popt1)' or 'V(popt1)', or None."""
     return _find_var(data, f"v({node})")
+
+
+def circuit_key(path):
+    """Identifies the circuit a results file comes from, so the Math variables follow it from the AC file to the NOISE
+    or TRAN file of the same schematic: the 'Title:' line of a QSPICE / LTspice file (the schematic path), otherwise the
+    folder + file name without a trailing _ac / _tran / _noise / _dc / _op."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(600)
+        txt = h.decode("utf-16-le", "ignore") if h[:2] in (b"T\x00", b"\xff\xfe") else h.decode("latin-1")
+        m = re.search(r"Title:\s*(.+)", txt.replace("\ufeff", ""))
+        if m and m.group(1).strip():
+            return "title:" + os.path.normcase(m.group(1).strip().lstrip("* ").strip())
+    except OSError:
+        pass
+    stem = re.sub(r"(?i)[_\- ]?(ac|tran|transient|noise|dc|op|step)$", "", os.path.splitext(os.path.basename(path))[0])
+    return "file:" + os.path.normcase(os.path.join(os.path.dirname(os.path.abspath(path)), stem))
 
 
 def add_auto_math(data):
@@ -3137,7 +3157,9 @@ def run_gui(path=None):
         def __init__(self, root):
             self.root = root
             self.path, self.data = None, None
-            self.math_defs = []            # (name, expression, axis side) of the Math variables
+            self.math_defs = []            # (name, expression, axis side) of the Math variables of the open file
+            self.circ_math = {}            # circuit key -> {name: (expression, side)}: Math follows the circuit to its other files
+            self.circ_key = None
             self.term_defs = []            # (tag, z_ref, loads, z_new, names) of "Port loads..."
             root.title(f"RF results viewer {VERSION}")
             root.geometry("1250x760")
@@ -3411,14 +3433,19 @@ def run_gui(path=None):
             if data.op:                                   # operating point: show the numbers, keep the current plot
                 self.show_op(p, data.op)
                 return
-            defs = self.math_defs if p == self.path else []
+            key = circuit_key(p)
+            if p == self.path:                            # reload: the current definitions
+                defs = list(self.math_defs)
+            else:                                         # another file: the Math of the same circuit (AC -> NOISE ...)
+                defs = [(nm, ex, sd) for nm, (ex, sd) in self.circ_math.get(key, {}).items()]
+            self.circ_key = key
             self.math_defs = []
-            for nm, ex, sd in defs:                        # keep the Math variables when the same file is reloaded
+            for nm, ex, sd in defs:                        # kept when the file is reloaded or its circuit comes back
                 try:
                     add_math(data, nm, ex, sd)
                     self.math_defs.append((nm, ex, sd))
                 except Exception:
-                    pass
+                    pass                                   # does not fit this analysis; stays stored for the others
             if p != self.path:                            # a newly opened file gets the AUTO_MATH dB curves
                 self.math_defs += add_auto_math(data)
             tdefs = self.term_defs if p == self.path else []
@@ -3656,6 +3683,8 @@ def run_gui(path=None):
             for n in gone:
                 remove_math(self.data, n)
             self.math_defs = [d for d in self.math_defs if d[0] not in gone]
+            for n in gone:
+                self.circ_math.get(self.circ_key, {}).pop(n, None)
             for d in list(self.term_defs):                  # removing one variable of a port-load set removes the set
                 if any(n in gone for n in d[4]):
                     for n in d[4]:
@@ -4199,6 +4228,7 @@ def run_gui(path=None):
                     err_v.set(str(e))
                     return
                 self.math_defs = [d for d in self.math_defs if d[0] != nm] + [(nm, expr, side_v.get())]
+                self.circ_math.setdefault(self.circ_key, {})[nm] = (expr, side_v.get())
                 err_v.set("")
                 self._refresh_names(select=nm)
                 vl.delete(0, "end")
