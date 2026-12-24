@@ -57,6 +57,7 @@ Home Assistant / sheet CSV files: "entity_id,state,last_changed" history exports
 Noise (QSPICE): the input-referred current noise I(INOISE_SPECTRUM) gets "[rtHz]" (A/sqrt(Hz)) and "[cum rms]" too; GAIN_ohm =
     V(onoise) / I(inoise) is added automatically.  "Noise contributors..." (under the variable list) ranks every resistor /
     transistor by its share of the output (or input-referred) noise, as spectral density at one frequency or rms in a band.
+Math: the X axis can be written x, freq, f, t, or by its name in the file (Frequency / time); omega = 2*pi*x.
 Math variables follow the circuit: define them on the AC file and they are there when you open the NOISE or TRAN file
     of the same schematic (the "Title:" line decides; an expression that does not fit the new analysis is skipped and
     comes back with the file it fits).  "Remove math" removes it from all of them.
@@ -102,7 +103,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-25 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-25 b"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -1322,9 +1323,9 @@ def _compile_expr(data, expr):
         if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, complex)):
             raise ValueError("Only numbers are allowed as constants")
         if isinstance(node, ast.Name) and not (node.id in mapping or node.id in funcs
-                                               or node.id in ("pi", "j", "x", "omega", "e", "inf")):
+                                               or node.id in ("pi", "j", "x", "omega", "e", "inf", "freq", "f", "t")):
             raise ValueError(f"Unknown name '{node.id}'. Use variable names from the list; "
-                             f"constants: pi, e, j, inf, x (the X axis), omega")
+                             f"constants: pi, e, j, inf, x / freq / f / t (the X axis), omega (2*pi*x)")
     return compile(tree, "<math>", "eval"), mapping
 
 
@@ -1354,7 +1355,8 @@ def evaluate_math(data, expr):
         base = series[first_ph][1]
         label0, x, _ = base[k if len(base) > 1 else 0]
         x = np.asarray(x, dtype=float)
-        env = {"pi": np.pi, "e": np.e, "j": 1j, "x": x, "omega": 2 * np.pi * x, "inf": np.inf}
+        env = {"pi": np.pi, "e": np.e, "j": 1j, "x": x, "freq": x, "f": x, "t": x,
+               "omega": 2 * np.pi * x, "inf": np.inf}
         env.update(_math_funcs(x))
         for ph, nm in mapping.items():
             if nm in data.deps:
@@ -4011,7 +4013,7 @@ def run_gui(path=None):
                         "Fits:     polyfit(y,order[,x1,x2])   logfit(y,order[,x1,x2]) (against log10 x);  inf = no limit\n"
                         "Edges:    rise(y)  fall(y)  (10-90 %; rise(y,20,80) = 20-80 %)   overshoot(y)  undershoot(y)  lowlevel(y)  highlevel(y)\n"
                         "Numbers accept SI suffixes: 1k  2.2meg  10u  4.7n  (m = milli, meg = mega).\n"
-                        "Constants: pi  e  j  x (the X axis)  omega (=2*pi*x).   Works on every .step run.")
+                        "Constants: pi  e  j  x = freq = f = t (the X axis: Hz / seconds)  omega (=2*pi*x).   Works on every .step run.")
             ttk.Label(rf, text=help_txt, foreground="gray", justify="left").pack(anchor="w", pady=(10, 0))
             # -- polynomial fit of the expression ---------------------------------------------
             fitf = ttk.LabelFrame(dlg, text="Polynomial fit of the expression above  (order 1 = straight line)")
