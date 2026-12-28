@@ -107,7 +107,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-28 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-28 c"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -260,8 +260,8 @@ def parse_pspice_dat(path, copy=False):
     Layout (found by analysing real files): key/value header (AnalysisName, NumberofAnalogColumns, NumberofAnalogRows ...),
     then the name table - one group per data column, the names of a group are aliases of the same data (V(R2:1), V1(R2) ...;
     the first column is the X axis: Time / Frequency / the swept source), then a table of block offsets, then one block per
-    column:  32 bytes of block header (row count at +8) followed by that many float64 (real files) or float64 pairs
-    (complex AC files).  Only the first run of the file is read (a .STEP / .TEMP sweep is not supported)."""
+    column:  32 bytes of block header (row count / capacity at +8) followed by float64 values (real columns) or, for complex AC columns, the real
+    parts and then the imaginary parts as two float64 arrays.  Only the first run of the file is read (a .STEP / .TEMP sweep is not supported)."""
     import struct
     b = _read_raw(path, copy)
     u32 = lambda q: struct.unpack_from("<I", b, q)[0]
@@ -304,16 +304,20 @@ def parse_pspice_dat(path, copy=False):
             break
     if offs is None:
         raise ValueError("PSpice .dat: block offset table not found")
-    stride = offs[1] - offs[0] if ncols > 1 else 8 * nrows + 32
-    cplx = stride == 16 * nrows + 32
-    cols = []
-    for o in offs:
-        rows = struct.unpack_from("<q", b, o + 8)[0]
-        if rows != nrows and not (0 < rows <= nrows):
+    cols, elem = [], 8
+    for i, o in enumerate(offs):
+        cap = struct.unpack_from("<q", b, o + 8)[0]         # capacity of the block (AnalogMemorySize) or the row count
+        if cap < 1:
             raise ValueError("PSpice .dat: unexpected block header")
-        if cplx:
-            a = np.frombuffer(b, "<f8", 2 * rows, o + 32).reshape(rows, 2)
-            cols.append(a[:, 0] + 1j * a[:, 1])
+        if i + 1 < len(offs):                                # 8 bytes per value (real) or 16 (complex pair)
+            elem = (offs[i + 1] - o - 32) // cap
+        if elem not in (8, 16):
+            raise ValueError("PSpice .dat: unexpected block size")
+        rows = min(nrows, cap)
+        if elem == 16:
+            re_ = np.frombuffer(b, "<f8", rows, o + 32)              # planar: all real parts, then all imaginary parts
+            im_ = np.frombuffer(b, "<f8", rows, o + 32 + 8 * cap)
+            cols.append(re_ + 1j * im_)
         else:
             cols.append(np.frombuffer(b, "<f8", rows, o + 32).copy())
     x = np.real(cols[0]).astype(float)
