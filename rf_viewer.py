@@ -53,6 +53,8 @@ Math (button under the variable list): new variables from expressions, e.g.  V(o
     "Add fit curve" and "Add residual".
 Instrument ".dat" exports with several traces (e.g. a spectrum analyzer: "Trace;1;", "Values;401;", then x;y; rows;
     empty lines ignored): every trace is one variable "Trace N" with its own X values.
+PSpice (OrCAD / Cadence) binary ".dat" probe files (.PROBE output of a TRAN / AC / DC run): every saved variable is listed
+    (V(node), I(part), W(part) and the V1()/V2() pin aliases); only the first run of a file is read.
 Home Assistant / sheet CSV files: "entity_id,state,last_changed" history exports (every entity = one curve, drawn as
     steps; 'unavailable' / 'unknown' are skipped) and tables whose first column is text or a date: with a time of day
     the X axis is the elapsed time (d hh:mm:ss), with a date only the X axis is the row number.
@@ -105,7 +107,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-28 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-28 b"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -245,6 +247,91 @@ def parse_trace_dat(path):
         data.curves[name] = [(name, x, y)]
         data.deps[name] = ([xname], y)
     data.indeps[xname] = np.array(traces[0]["x"], float)
+    return data
+
+
+def is_pspice_dat(head):
+    """PSpice / OrCAD binary probe file (.dat): a header of key/value records, always with these two keys."""
+    return b"AnalysisName\x00" in head and b"NumberofAnalogRows\x00" in head
+
+
+def parse_pspice_dat(path, copy=False):
+    """PSpice (OrCAD / Cadence) binary waveform file '.dat' written by a .PROBE run.
+    Layout (found by analysing real files): key/value header (AnalysisName, NumberofAnalogColumns, NumberofAnalogRows ...),
+    then the name table - one group per data column, the names of a group are aliases of the same data (V(R2:1), V1(R2) ...;
+    the first column is the X axis: Time / Frequency / the swept source), then a table of block offsets, then one block per
+    column:  32 bytes of block header (row count at +8) followed by that many float64 (real files) or float64 pairs
+    (complex AC files).  Only the first run of the file is read (a .STEP / .TEMP sweep is not supported)."""
+    import struct
+    b = _read_raw(path, copy)
+    u32 = lambda q: struct.unpack_from("<I", b, q)[0]
+
+    def key_int(key):
+        m = re.search(re.escape(key.encode()) + rb"\x00", b)
+        return u32(m.end()) if m else None
+    ncols, nrows = key_int("NumberofAnalogColumns"), key_int("NumberofAnalogRows")
+    if not ncols or not nrows:
+        raise ValueError("PSpice .dat: no analog columns / rows in the header")
+    m = re.search(rb"AnalysisName\x00", b)
+    analysis = b[m.end() + 4:m.end() + 4 + u32(m.end())].decode("latin-1") if m else ""
+    # name table: groups of [1][8][n]  n x ([len][name][0])   (the very first group has no leading 1)
+    k = b.find(b"SweepMode\x00") + len(b"SweepMode\x00") + 8          # after the SweepMode value and the column count
+    p = k
+    groups = []
+    while len(groups) < ncols:
+        if p + 8 <= len(b) and u32(p) == 1 and u32(p + 4) == 8:
+            p += 4
+        if p + 8 > len(b) or u32(p) != 8:
+            break
+        n, q, names = u32(p + 4), p + 8, []
+        for _ in range(n):
+            ln = u32(q)
+            names.append(b[q + 4:q + 4 + ln].decode("latin-1"))
+            q += 4 + ln + 1
+        groups.append(names)
+        p = q
+    if len(groups) != ncols:
+        raise ValueError(f"PSpice .dat: found {len(groups)} name groups but the header says {ncols} columns")
+    # table of block offsets: 8 zero bytes, then ncols uint64 (the 3rd uint64 onward in files seen so far)
+    offs = None
+    for skip in range(0, 64, 4):
+        try:
+            cand = [struct.unpack_from("<Q", b, p + skip + 8 * i)[0] for i in range(ncols)]
+        except struct.error:
+            break
+        if all(0 < c < len(b) for c in cand) and cand == sorted(cand) and cand[0] > p:
+            offs = cand
+            break
+    if offs is None:
+        raise ValueError("PSpice .dat: block offset table not found")
+    stride = offs[1] - offs[0] if ncols > 1 else 8 * nrows + 32
+    cplx = stride == 16 * nrows + 32
+    cols = []
+    for o in offs:
+        rows = struct.unpack_from("<q", b, o + 8)[0]
+        if rows != nrows and not (0 < rows <= nrows):
+            raise ValueError("PSpice .dat: unexpected block header")
+        if cplx:
+            a = np.frombuffer(b, "<f8", 2 * rows, o + 32).reshape(rows, 2)
+            cols.append(a[:, 0] + 1j * a[:, 1])
+        else:
+            cols.append(np.frombuffer(b, "<f8", rows, o + 32).copy())
+    x = np.real(cols[0]).astype(float)
+    xname = groups[0][0]
+    if xname.lower() == "time":
+        xname = "time"
+    elif xname.lower() in ("frequency", "freq"):
+        xname = "Frequency"
+    data = QucsData()
+    data.indeps[xname] = x
+    for names, y in zip(groups[1:], cols[1:]):
+        for nm in names:
+            if nm in data.deps:
+                continue
+            data.deps[nm] = ([xname], y)
+            data.kinds[nm] = "current" if nm.upper().startswith("I(") else "voltage"
+    data.xlabel = None
+    data.x_lin = not xname.lower().startswith("freq")
     return data
 
 
@@ -1728,6 +1815,8 @@ def load_any(path, x_unit="Auto"):
         return _with_retry(parse_ltspice, path)
     if first.startswith(b"Title:") and b"Variables:" in first or path.lower().endswith(".qraw"):
         return _with_retry(parse_qraw, path)
+    if path.lower().endswith(".dat") and is_pspice_dat(first):
+        return _with_retry(parse_pspice_dat, path)   # PSpice binary probe file
     with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         head = next((ln.strip() for ln in f if ln.strip()), "")
     if head.lower().startswith("<qucs dataset"):
