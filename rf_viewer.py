@@ -51,6 +51,8 @@ Math (button under the variable list): new variables from expressions, e.g.  V(o
     Fits: polyfit(y,order[,x1,x2]) and logfit(...) (against log10 x).  The Math window also has a "Polynomial fit"
     panel: order, X range ("Use visible X range"), "Show coefficients" (equation, R2, slope; per decade for log X),
     "Add fit curve" and "Add residual".
+Instrument ".dat" exports with several traces (e.g. a spectrum analyzer: "Trace;1;", "Values;401;", then x;y; rows;
+    empty lines ignored): every trace is one variable "Trace N" with its own X values.
 Home Assistant / sheet CSV files: "entity_id,state,last_changed" history exports (every entity = one curve, drawn as
     steps; 'unavailable' / 'unknown' are skipped) and tables whose first column is text or a date: with a time of day
     the X axis is the elapsed time (d hh:mm:ss), with a date only the X axis is the row number.
@@ -103,7 +105,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-25 c"      # raise on every change; shown in the window title
+VERSION = "2026-12-28 a"      # raise on every change; shown in the window title
 
 import numpy as np
 from matplotlib.figure import Figure
@@ -146,6 +148,7 @@ class QucsData:
         self.curves = {}     # optional: name -> [(label, x, y), ...] (stepped files whose steps have their own X)
         self.time_fmt = None  # "duration" (X = seconds, shown as d hh:mm:ss) | "samples" (X = row number) | None
         self.xlabel = None    # text for the X axis (overrides the variable name)
+        self.x_lin = False    # the file says its X axis is linear (spectrum analyzer export): do not start with Log X
         self.steps = False    # draw as steps (a state that holds its value until the next change)
 
 
@@ -189,6 +192,60 @@ def _to_array(tokens):
     if any(isinstance(v, complex) for v in vals):
         return np.array(vals, dtype=complex)
     return np.array(vals, dtype=float)
+
+
+def parse_trace_dat(path):
+    """Text export of an instrument / probe program with several traces in one file: a header of 'key;value;...' lines,
+    then for every trace  'Trace;N;'  (optional per-trace keys such as Values;401;)  and rows  'x;y;'  (or x,y / x y).
+    Empty lines anywhere are ignored.  Without 'Trace;' lines a new trace starts whenever X goes back (probe-style
+    exports with one X column per graph).  Every trace is one variable with its own X values (Trace 1, Trace 2 ...)."""
+    num = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+    meta, traces, cur = {}, [], None
+
+    def start(label=None):
+        nonlocal cur
+        cur = {"label": label, "x": [], "y": [], "meta": {}}
+        traces.append(cur)
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            parts = [t.strip() for t in re.split(r"[;\t]|,(?=[^,]*$)|\s{2,}", line) if t.strip() != ""] \
+                if ";" in line or "\t" in line else line.replace(",", " ").split()
+            if len(parts) >= 2 and num.match(parts[0]) and num.match(parts[1]):
+                x, y = float(parts[0]), float(parts[1])
+                if cur is None or (cur["x"] and x < cur["x"][-1] and not cur.get("explicit")):
+                    start()
+                cur["x"].append(x)
+                cur["y"].append(y)
+                continue
+            if ";" not in line or len(parts) < 2:
+                continue                                    # e-mail text, notes ...
+            key, val = parts[0], parts[1]
+            if key.lower() == "trace":
+                start(f"Trace {val}")
+                cur["explicit"] = True
+            elif cur is not None and cur.get("explicit") and not cur["x"]:
+                cur["meta"][key] = val                      # keys between 'Trace;N;' and its values
+            elif cur is None or not cur.get("explicit"):
+                meta[key] = val
+    traces = [t for t in traces if len(t["x"]) >= 2]
+    if not traces:
+        raise ValueError("No x;y rows found in this file.")
+    unit = meta.get("x-Unit", "").strip()
+    xname = {"hz": "Frequency", "s": "time"}.get(unit.lower(), unit or "x")
+    data = QucsData()
+    data.x_lin = meta.get("x-Axis", "").upper().startswith("LIN") or xname != "Frequency"
+    for n, t in enumerate(traces, 1):
+        name = t["label"] or f"Trace {n}"
+        x, y = np.array(t["x"], float), np.array(t["y"], float)
+        if len(set(name for name in data.deps)) and name in data.deps:
+            name = f"{name} ({n})"
+        data.curves[name] = [(name, x, y)]
+        data.deps[name] = ([xname], y)
+    data.indeps[xname] = np.array(traces[0]["x"], float)
+    return data
 
 
 def parse_qucs_dat(path):
@@ -1675,6 +1732,11 @@ def load_any(path, x_unit="Auto"):
         head = next((ln.strip() for ln in f if ln.strip()), "")
     if head.lower().startswith("<qucs dataset"):
         return parse_qucs_dat(path)
+    if path.lower().endswith(".dat"):                 # instrument / probe text export: several x;y traces in one file
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            txt = f.read(6000)
+        if re.search(r"(?mi)^\s*Trace;\d+;?\s*$", txt) or re.search(r"(?mi)^\s*Values;\d+;?\s*$", txt):
+            return parse_trace_dat(path)
     return parse_csv(path, x_unit)
 
 
@@ -3470,7 +3532,7 @@ def run_gui(path=None):
             self.file_order = names
             self.sel = {n for n in names if n in old}
             self._fill_list()
-            self.logx.set("freq" in data.deps[names[0]][0][0].lower())
+            self.logx.set("freq" in data.deps[names[0]][0][0].lower() and not data.x_lin)
             self.root.title(f"RF results viewer {VERSION} - {os.path.basename(p)}")
             self._sig = self._file_sig()
             self._apply_mode()
