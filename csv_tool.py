@@ -21,7 +21,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.ticker import EngFormatter
 
-VERSION = "2027-01-01 c"
+VERSION = "2027-01-01 d"
 
 _SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "meg": 1e6, "g": 1e9, "t": 1e12}
 _NUM = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(meg|mil|[fpnuµmkgt])?[a-z]*\s*$", re.I)
@@ -671,6 +671,10 @@ class CsvTool:
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     root = tk.Tk()
+    try:                                                     # csv_tool.ico next to this file
+        root.iconbitmap(os.path.join(os.path.dirname(os.path.abspath(__file__)), "csv_tool.ico"))
+    except Exception:
+        pass
     app = CsvTool(root)
     root.app = app
     if argv:
