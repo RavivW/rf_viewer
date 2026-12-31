@@ -11,6 +11,9 @@ Requirements (once, while online):
 Usage:
     python rf_viewer.py                   -> file-open dialog
     python rf_viewer.py results.csv       -> open this file directly
+    python rf_viewer.py results.dat --select S21_dB_T-COIL,S11_dB_T-COIL
+                                          -> open it with these variables already ticked (comma separated; case and a
+                                             leading "ac." are ignored; applies to the first file opened only)
 
 CSV layout (auto-detected; comma / semicolon / tab / space separated, '#' comment lines allowed)
     first column                 frequency (or time). Unit taken from the header ("f [GHz]", "freq_MHz")
@@ -107,9 +110,11 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-28 c"      # raise on every change; shown in the window title
+VERSION = "2026-12-31 a"      # raise on every change; shown in the window title
 
 import numpy as np
+
+PRESELECT = []                # variable names given with --select on the command line (used once, on the first open)
 from matplotlib.figure import Figure
 from matplotlib.ticker import EngFormatter, LogFormatter, LogLocator, Locator
 
@@ -1561,6 +1566,8 @@ def add_math(data, name, expr, side="Auto"):
 #                                                       Hsinc and Hlf are taken from the file when it has them)
 # Node names are matched with or without a prefix such as "ac.".
 AUTO_S21 = ("popt1", "popt2")
+# Display names of the circuits in EAM_Sparams.circuit123_compare.sch: output node -> (name, its input node).
+CIRCUIT_NAMES = {"popt1": ("trnms_line", "in"), "popt2": ("normal", "in2")}
 S21_FALLBACK = ("sin(pi*x*120*3.3/3e14)/(pi*x*120*3.3/3e14)"
                 "*exp(ln(10)*4/120*exp(-0.28*x/1e9))")     # Hsinc*Hlf with Lactive = 120, as in the schematic
 
@@ -1597,6 +1604,55 @@ def circuit_key(path):
     return "file:" + os.path.normcase(os.path.join(os.path.dirname(os.path.abspath(path)), stem))
 
 
+def rename_circuit_traces(data):
+    """Rename the schematic's own S11 / S21 equations: ac.s21_db -> S21_dB_trnms_line (circuit of popt1),
+    ac.s21_db_tc -> S21_dB_T-COIL (circuit of popt1_tc).  Only when the file has that output node."""
+    for node, suffix, tag in (("popt1", "", "trnms_line"), ("popt1_tc", "_tc", "T-COIL")):
+        if not _find_voltage(data, node):
+            continue
+        for sp in ("S11", "S21"):
+            for db in ("", "_dB"):
+                old = _find_var(data, f"{sp}{db}{suffix}")
+                new = f"{sp}{db}_{tag}"
+                if not old or new in data.deps:
+                    continue
+                data.deps = {new if k == old else k: v for k, v in data.deps.items()}   # keeps the order
+                if old in data.kinds:
+                    data.kinds[new] = data.kinds.pop(old)
+                data.suggest = [new if k == old else k for k in data.suggest]
+                if old in data.curves:
+                    data.curves[new] = data.curves.pop(old)
+
+
+COMPARE = [False]            # --compare: list only the dB S21 / S11 of the three circuits
+COMPARE_CIRCUITS = ("trnms_line", "normal", "T-COIL")        # circuit 1, 2, 3
+
+
+def compare_view(data):
+    """Reduce a file of EAM_Sparams.circuit123_compare.sch to six real dB traces.  -> True if it was that file."""
+    hs, hl = _find_var(data, "hsinc"), _find_var(data, "hlf")
+    vi, vo = _find_voltage(data, "in2"), _find_voltage(data, "popt2")
+    others = [f"{sp}_dB_{c}" for sp in ("S21", "S11") for c in ("trnms_line", "T-COIL")]
+    if not (vi and vo and hs and hl and all(n in data.deps for n in others)):
+        return False
+    dep = data.deps[vo][0]
+    with np.errstate(divide="ignore"):                  # circuit 2 has no equation in the schematic
+        data.deps["S11_dB_normal"] = (dep, 20 * np.log10(np.abs(2 * data.deps[vi][1] - 1)))
+        data.deps["S21_dB_normal"] = (dep, 20 * np.log10(np.abs(2 * data.deps[vo][1]
+                                                              * data.deps[hs][1] * data.deps[hl][1])))
+    names = [f"{sp}_dB_{c}" for sp in ("S21", "S11") for c in COMPARE_CIRCUITS]
+    fvar = data.deps[vo][0][0]                          # keep the complex S21 for "Eye from S21..."
+    data.eye_tf = {c: (np.real(data.indeps[fvar]), data.deps[f"S21_{c}"][1])
+                   for c in ("trnms_line", "T-COIL") if f"S21_{c}" in data.deps}
+    data.eye_tf["normal"] = (np.real(data.indeps[fvar]), 2 * data.deps[vo][1] * data.deps[hs][1] * data.deps[hl][1])
+    data.eye_tf = {f"S21_{c}": data.eye_tf[c] for c in COMPARE_CIRCUITS if c in data.eye_tf}
+    data.eye_formula = {"S21_trnms_line": "2 V(popt1) Hsinc Hlf", "S21_normal": "2 V(popt2) Hsinc Hlf",
+                        "S21_T-COIL": "2 V(popt1_tc) Hsinc Hlf"}
+    data.deps = {n: (data.deps[n][0], np.real(data.deps[n][1])) for n in names}
+    data.compare = True
+    return True
+
+
 def add_auto_math(data):
     """Add S11 for every input node 'in', 'in2', ... and S21 for the nodes in AUTO_S21 that exist.
     -> [(name, expr, side)] that were added."""
@@ -1614,16 +1670,18 @@ def add_auto_math(data):
 
     ins = sorted((m.group(1).lower() for n in data.deps for m in [re.match(r"(?:.*\.)?v\((in\d*)\)$", n, re.I)] if m),
                  key=lambda t: (len(t), t))
+    labels = {out: name for out, (name, _) in CIRCUIT_NAMES.items() if _find_voltage(data, out)}
+    in_labels = {CIRCUIT_NAMES[out][1]: name for out, name in labels.items()}
     for node in ins:
         vi = _find_voltage(data, node)
         if vi:
-            put(f"S11_{node}", f"2*{vi}-1")
+            put(f"S11_{in_labels.get(node, node)}", f"2*{vi}-1")
     hs, hl = _find_var(data, "hsinc"), _find_var(data, "hlf")
     factor = f"{hs}*{hl}" if hs and hl else S21_FALLBACK
     for node in AUTO_S21:
         vo = _find_voltage(data, node)
         if vo:
-            put(f"S21_{node}", f"2*{vo}*{factor}")
+            put(f"S21_{labels.get(node, node)}", f"2*{vo}*{factor}")
     # noise files: transimpedance gain  V(onoise) / I(inoise)  in ohm (input-referred current noise vs output noise)
     vo = next((n for n in data.deps if re.fullmatch(r"V\(onoise(?:_spectrum)?\) \[rtHz\]", n, re.I)), None)
     ii = next((n for n in data.deps if re.fullmatch(r"I\((?:i|o)noise(?:_spectrum)?\) \[rtHz\]", n, re.I)), None)
@@ -1809,6 +1867,28 @@ def parse_ltspice(path, copy=False):
         for nm, y in series:
             data.deps[nm] = ([xname], y)
     return data
+
+
+def auto_trim(path):
+    """Qucs-S results of the T-coil study schematics in DEFAULT_DIR: run trim_results.py on them before loading
+    (a fresh F2 file holds the dB curves as complex numbers, which would be converted to dB a second time)."""
+    p = os.path.abspath(path)
+    script = os.path.join(DEFAULT_DIR, "trim_results.py")
+    if (os.path.normcase(os.path.dirname(p)) != os.path.normcase(os.path.abspath(DEFAULT_DIR))
+            or os.path.basename(p).lower() not in ("eam_diff_sparams.dat.ngspice", "eam_diff_compare.dat.ngspice",
+                                                     "eam_diff_tcoil.dat.ngspice")
+            or not os.path.isfile(script)):
+        return
+    try:
+        with open(p, "rb") as f:
+            if not f.read().rstrip().endswith((b"</dep>", b"</indep>")):
+                return                                   # still being written
+        ns = {"__name__": "trim_results", "__file__": script}
+        with open(script, encoding="utf-8") as f:
+            exec(compile(f.read(), script, "exec"), ns)
+        ns["trim"](ns["Path"](p))
+    except (Exception, SystemExit) as e:                 # load the file as it is
+        print("auto trim failed:", e)
 
 
 def load_any(path, x_unit="Auto"):
@@ -2343,6 +2423,10 @@ class Plotter:
             rows = [(p, [n for n in names if rf_family(n) == f], f or "other") for f in fams for p in panels]
         else:
             rows = [(p, list(names), None) for p in panels]
+        compare = getattr(data, "compare", False) and panels == ["Real"]
+        if compare:
+            rows = [("Real", [n for n in names if n.startswith(sp + "_dB_")], None) for sp in ("S21", "S11")]
+            rows = [r for r in rows if r[1]] or [("Real", [], None)]
         multi = len(rows) > 1
         axes = list(fig.subplots(len(rows), 1, sharex=True)) if multi else [fig.add_subplot(111)]
         self.axes, self.ax = axes, axes[0]
@@ -2378,11 +2462,16 @@ class Plotter:
                             tw = ax.twinx()
                             self.twins[ax] = tw
                         tgt = tw
-                    col = f"C{colors.setdefault(label, len(colors)) % 10}"
+                    if compare:                      # same colour for a circuit in both graphs
+                        col = f"C{COMPARE_CIRCUITS.index(label.split('_dB_', 1)[1])}"
+                    else:
+                        col = f"C{colors.setdefault(label, len(colors)) % 10}"
                     tgt.plot(x, yt, label=label, linewidth=1.4, color=col)
                     self.curves.append((label if len(rows) == 1 else f"{label} - {panel}", x, yt, tgt))
                     n_curves += 1
             base = ylabels.pop() if len(ylabels) == 1 else panel if panel != "Auto" else ""
+            if compare and rnames:
+                base = rnames[0][:3] + " [dB]"
             if tw is not None:
                 base = base or ("Real" if panel in ("Auto", "Real") else panel)
                 ax.set_ylabel(f"{base} - voltage")
@@ -2398,8 +2487,13 @@ class Plotter:
             for a in (ax, tw):
                 if a is not None:
                     a.set_yscale("log" if use_log else "linear")
+            # variables that already hold dB values (S21_dB_...), shown as "Real": cursors and markers say dB
+            in_db = (panel in ("Auto", "Real") and tw is None and bool(rnames)
+                     and all(re.search(r"(?<![a-z])db(?![a-z])", n, re.I) for n in rnames))
             if panel == "Group delay":
                 self._eng_y(ax, "s", use_log)
+            elif in_db:
+                self.ysuffix[ax] = " dB"
             elif base != "dB" and not panel.startswith(("dB", "Phase")) and not (fam and tw is None):
                 if tw is not None:
                     self._eng_y(ax, "V", use_log)
@@ -2419,7 +2513,7 @@ class Plotter:
         else:
             axes[0].xaxis.set_major_formatter(self.xfmt)
         if n_curves:
-            self._legend(axes[0], "best", 9, more=axes[1:] if any(f for _, _, f in rows) else ())
+            self._legend(axes[0], "best", 9, more=axes[1:] if compare or any(f for _, _, f in rows) else ())
         else:
             axes[0].text(0.5, 0.5, "Select variables in the list" if not names else
                          "Nothing to show for the chosen panels\n"
@@ -3087,6 +3181,10 @@ def fft_analyze(f, amp, f0=None, nharm=9):
     return {"f0": fa, "a0": a0, "harmonics": harm, "thd": thd}
 
 
+# folder the Open dialog starts in while no file is loaded
+DEFAULT_DIR = r"C:\Design\c_T-coil\simulation\Qucs\Qucs_t-coil_sim\hdi_diff_tcoil_claude"
+
+
 def run_gui(path=None):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
@@ -3524,6 +3622,10 @@ def run_gui(path=None):
             bf4 = ttk.Frame(left)
             bf4.pack(side="bottom", fill="x", pady=(3, 0))
             ttk.Button(bf4, text="Save selected as CSV...", command=self.save_csv).pack(side="left", expand=True, fill="x")
+            bf5 = ttk.Frame(left)
+            bf5.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf5, text="Eye diagram...", command=lambda: self.open_eye() if self.time_mode
+                       else self.open_s21_eye()).pack(side="left", expand=True, fill="x")
             lf = ttk.Frame(left)
             lf.pack(fill="y", expand=True)
             sb = ttk.Scrollbar(lf, orient="vertical")
@@ -3544,7 +3646,9 @@ def run_gui(path=None):
 
         # -- data ---------------------------------------------------------------
         def open_file(self):
-            start = os.path.dirname(self.path) if self.path else os.getcwd()
+            start = os.path.dirname(self.path) if self.path else DEFAULT_DIR
+            if not os.path.isdir(start):
+                start = os.getcwd()
             p = filedialog.askopenfilename(
                 title="Open results file", initialdir=start,
                 filetypes=[("Qucs-S / QSPICE / LTspice / ngspice / CSV results", "*.dat *.ngspice *.qraw *.raw *.csv *.txt"),
@@ -3582,6 +3686,7 @@ def run_gui(path=None):
 
         def load(self, p, quiet=False):
             try:
+                auto_trim(p)
                 data = load_any(p, self.xunit.get())
             except Exception as e:
                 if quiet:
@@ -3591,6 +3696,8 @@ def run_gui(path=None):
             if data.op:                                   # operating point: show the numbers, keep the current plot
                 self.show_op(p, data.op)
                 return
+            rename_circuit_traces(data)
+            compare = COMPARE[0] and compare_view(data)
             key = circuit_key(p)
             if p == self.path:                            # reload: the current definitions
                 defs = list(self.math_defs)
@@ -3604,7 +3711,7 @@ def run_gui(path=None):
                     self.math_defs.append((nm, ex, sd))
                 except Exception:
                     pass                                   # does not fit this analysis; stays stored for the others
-            if p != self.path:                            # a newly opened file gets the AUTO_MATH dB curves
+            if p != self.path and not compare:            # a newly opened file gets the AUTO_MATH dB curves
                 self.math_defs += add_auto_math(data)
             tdefs = self.term_defs if p == self.path else []
             self.term_defs = []
@@ -3617,7 +3724,15 @@ def run_gui(path=None):
             if not names:
                 messagebox.showwarning("Nothing to plot", "No plottable variables found in this file.")
                 return
+            pre_real = False
             old = set(self.sel)                          # a reload keeps the selection; the first open selects nothing
+            if p != self.path and PRESELECT:             # --select on the command line: tick these on the first open
+                want = {w.lower() for w in PRESELECT}
+                old = {n for n in names if n.lower() in want or n.lower().split(".", 1)[-1] in want}
+                PRESELECT.clear()
+                pre_real = bool(old)                     # the picked curves are already in dB: show them as "Real"
+            if compare and p != self.path:               # compare view: all six ticked
+                old, pre_real = set(names), True
             if p != self.path:
                 self._reset_cursors()
                 self._fresh_view = True
@@ -3630,6 +3745,9 @@ def run_gui(path=None):
             self._sig = self._file_sig()
             self._apply_mode()
             self._auto_panels()
+            if pre_real:
+                for k, v in self.panel_vars.items():
+                    v.set(k == "Real")
             self.replot()
 
         # -- FFT ----------------------------------------------------------------
@@ -3821,6 +3939,44 @@ def run_gui(path=None):
             eye_view.EyeWindow(self.root, eye_view.Path(self.path).resolve(), curves)
 
         # -- math ---------------------------------------------------------------
+        def open_s21_eye(self):
+            """Eye of a random pattern through the complex S21 curves (frequency-domain data)."""
+            if not self.data:
+                return
+            curves = dict(getattr(self.data, "eye_tf", {}))
+            if not curves:                               # any other file: the ticked complex curves
+                names = self.selected_names()
+                if not any(np.iscomplexobj(self.data.deps[n][1]) and np.any(np.imag(self.data.deps[n][1]))
+                           for n in names):              # nothing suitable ticked: take S21 itself
+                    names = [n for n in plottable_names(self.data) if n.lower() in ("s21", "ac.s21")]
+                for nm in names:
+                    if "freq" not in self.data.deps[nm][0][0].lower():
+                        continue
+                    for label, x, y, *_ in build_series(self.data, nm)[1]:
+                        f, first = np.unique(np.real(x), return_index=True)
+                        if np.iscomplexobj(y) and np.any(np.imag(y)) and len(f) > 2:
+                            curves[label] = (f, np.asarray(y)[first])
+            if not curves or len(curves) > 4:
+                messagebox.showinfo("Eye from S21", "Tick 1 to 4 complex transfer curves (S21, not the dB "
+                                                    "version) in the variable list, then press the button again.")
+                return
+            loads = {}                                   # S11 of the same circuit, for the ADS driver option
+            for label in curves:
+                want = re.sub("s21", "s11", label, flags=re.I)
+                var = next((n for n in self.data.deps if n.lower() == want.lower() and n != label), None)
+                if var and np.iscomplexobj(self.data.deps[var][1]):
+                    x, y = build_series(self.data, var)[1][0][1:3]
+                    f, first = np.unique(np.real(x), return_index=True)
+                    loads[label] = (f, np.asarray(y)[first])
+            try:
+                import eye_s21
+            except ImportError as e:
+                messagebox.showinfo("Eye from S21", f"The eye window could not be started ({e}).\n"
+                                    "It needs eye_s21.py next to rf_viewer.py and  pip install scipy.")
+                return
+            eye_s21.S21EyeWindow(self.root, os.path.abspath(self.path), curves,
+                                 getattr(self.data, "eye_formula", None), loads)
+
         def _refresh_names(self, select=None):
             names = plottable_names(self.data)
             self.file_order = names
@@ -4727,7 +4883,15 @@ def run_gui(path=None):
 
 
 if __name__ == "__main__":
-    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    argv = sys.argv[1:]
+    if "--compare" in argv:
+        COMPARE[0] = True
+        argv.remove("--compare")
+    if "--select" in argv:
+        i = argv.index("--select")
+        PRESELECT.extend(s.strip() for s in (argv[i + 1] if i + 1 < len(argv) else "").split(",") if s.strip())
+        del argv[i:i + 2]
+    arg = argv[0] if argv else None
     if arg and not os.path.isfile(arg):
         print(f"File not found: {arg}")
         sys.exit(1)

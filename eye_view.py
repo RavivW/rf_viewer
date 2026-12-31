@@ -21,6 +21,11 @@ from matplotlib.figure import Figure
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / "eye_tdecq.py"
 NONE = "(none)"
+HELP = ("Swing: highest minus lowest point of the electrical signal.\n"
+        "TDECQ: extra optical power this transmitter needs compared with an ideal one, after the reference "
+        "receiver (and FFE).  Lower is better, 0 dB is ideal.\n"
+        "ER (extinction ratio): top level / bottom level of the light, in dB.  "
+        "OMA (optical modulation amplitude): top level minus bottom level, in mW.")
 
 
 def ads_python():
@@ -174,6 +179,7 @@ class EyeWindow:
             self.status.set("Symbol rate not found: type it in the GBd box")
             return
         self.fig.suptitle(f"{self.path.name}   |   {gbd:g} GBd")
+        self.fig.supxlabel(HELP, fontsize=9)
         elec, opt = self.sel["elec"].get(), self.sel["opt"].get()
         if elec == NONE:
             message(self.ax[0], "Electrical", "no signal selected")

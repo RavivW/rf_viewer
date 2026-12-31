@@ -34,6 +34,9 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Math filters: `median`, `hampel` (spike removal), `savgol`, `gauss`, `lpf` / `hpf`; polynomial fit (`polyfit`, `logfit`) with a Fit panel showing the equation, R2 and slope per decade
 - Y min / Y max boxes for the XY graphs, automatic S11 / S21 Math variables on open (AUTO_MATH), Eye / TDECQ button (needs eye_view.py)
 - Eye / TDECQ window: `eye_view.py`, `eye_tdecq.py`, `tdecq.py` (keep the three next to `rf_viewer.py`; the TDECQ calculation needs the Python that comes with Keysight ADS, the eye diagrams do not)
+- Eye from complex S21: tick 1-4 S21 curves and press "Eye diagram..." (PRBS7...31 NRZ / PAM4 pattern, TDECQ / TDEC, OMA and ER); needs `eye_s21.py` and scipy
+- Circuit names (`CIRCUIT_NAMES` in `rf_viewer.py`) rename the traces of the compared circuits; `--compare` lists only the dB S21 / S11 of the circuits
+- Command line: `rf_viewer.py file --select "S21_out,V(out)"` ticks those variables on open; `--compare` as above
 - FFT of TRAN data with windows and THD
 - Port loads (R, L, C) on S-parameter files, separate S / Y / Z graphs
 - Save selected variables (including Math results) as CSV: "Save selected as CSV..." under the variable list
@@ -42,6 +45,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 
 ## Files
 - `rf_viewer.py` – the viewer (the `VERSION` line at the top is shown in the window title)
+- `eye_view.py`, `eye_s21.py`, `eye_tdecq.py`, `tdecq.py` – eye diagram / TDECQ windows (from TRAN data or from complex S21)
 - `s3p_to_s2p.py` – converts a 3-port Touchstone file to 2-port
 - `rf_viewer.ico` – icon
 
