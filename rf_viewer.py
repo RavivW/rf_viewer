@@ -110,7 +110,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-31 b"      # raise on every change; shown in the window title
+VERSION = "2026-12-31 c"      # raise on every change; shown in the window title
 
 import numpy as np
 
@@ -3951,7 +3951,9 @@ def run_gui(path=None):
                                     "It must be next to rf_viewer.py.")
                 return
             matched_snr.MatchedSnrWindow(self.root, load_any, build_series, plottable_names,
-                                         cur_path=self.path, cur_data=self.data)
+                                         cur_path=self.path, cur_data=self.data,
+                                         evalexpr=lambda d, ex: (add_math(d, "VO_expr", ex), "VO_expr")[1],
+                                         parse_number=parse_level)
 
         def open_s21_eye(self):
             """Eye of a random pattern through the complex S21 curves (frequency-domain data)."""

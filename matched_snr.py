@@ -28,7 +28,7 @@ def _uniform(t, v, dt, n):
     return np.interp(tt, t, v, right=0.0)
 
 
-def matched_snr(t_vi, vi, t_vo, vo, f_n, en, baseline=True):
+def matched_snr(t_vi, vi, t_vo, vo, f_n, en, baseline=True, vo_zero=None):
     """-> dict(S, N, snr, snr_db, N_w, snr_w, snr_w_db, lag, out_frac, vin_max)"""
     t_vi, vi = np.asarray(t_vi, float), np.asarray(vi, float)
     t_vo, vo = np.asarray(t_vo, float), np.asarray(vo, float)
@@ -50,9 +50,15 @@ def matched_snr(t_vi, vi, t_vo, vo, f_n, en, baseline=True):
     t_vo, vo = t_vo[o], vo[o]
     o = np.argsort(f_n, kind="stable")
     f_n, en = f_n[o], en[o]
-    if baseline:                                              # the first 5 % of each trace is the zero level
+    if baseline:                                              # the zero level: first 5 % of VI, and of VO unless a window is given
         vi = vi - np.median(vi[: max(3, vi.size // 20)])
-        vo = vo - np.median(vo[: max(3, vo.size // 20)])
+        if vo_zero:
+            w = (t_vo >= min(vo_zero)) & (t_vo <= max(vo_zero))
+            if w.sum() < 3:
+                raise ValueError("the VO zero-level window holds fewer than 3 points")
+            vo = vo - np.median(vo[w])
+        else:
+            vo = vo - np.median(vo[: max(3, vo.size // 20)])
     top = vi.max() if vi.max() > 0 else vi[np.argmax(np.abs(vi))]
     if top == 0:
         raise ValueError("VI is zero")
@@ -99,10 +105,11 @@ def _fmt(v):
 class MatchedSnrWindow:
     """loader(path) -> data, series(data, name) -> (xname, [(label, x, y)]), names(data) -> list of variables"""
 
-    def __init__(self, root, loader, series, names, cur_path=None, cur_data=None, vi_default=None):
-        self.loader, self.series, self.names = loader, series, names
+    def __init__(self, root, loader, series, names, cur_path=None, cur_data=None, vi_default=None, evalexpr=None, parse_number=None):
+        self.loader, self.series, self.names, self.evalexpr = loader, series, names, evalexpr
         self.cur_path, self.cur_data = cur_path, cur_data
         self.vi = None                                        # (t, v, label)
+        self.parse = parse_number or float
         self.runs = []                                        # dicts: label, result
         self.win = tk.Toplevel(root)
         self.win.title("Matched filter SNR")
@@ -121,6 +128,16 @@ class MatchedSnrWindow:
         self.base_v = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="Subtract the zero level (first 5 % of VI and VO)", variable=self.base_v,
                         command=self.recalc).pack(side="left")
+        self.z0, self.z1 = tk.StringVar(), tk.StringVar()
+        ttk.Label(opt, text="   VO zero level from").pack(side="left")
+        for var in (self.z0, self.z1):
+            e = ttk.Entry(opt, textvariable=var, width=9)
+            e.pack(side="left", padx=2)
+            e.bind("<Return>", lambda ev: self.recalc())
+            e.bind("<FocusOut>", lambda ev: self.recalc())
+            if var is self.z0:
+                ttk.Label(opt, text="to").pack(side="left")
+        ttk.Label(opt, text="s (empty = first 5 %)").pack(side="left")
         ttk.Button(opt, text="Add run...", command=self.add_run).pack(side="left", padx=(20, 4))
         ttk.Button(opt, text="Remove", command=self.remove_run).pack(side="left")
         ttk.Button(opt, text="Copy table", command=self.copy_table).pack(side="left", padx=4)
@@ -194,7 +211,7 @@ class MatchedSnrWindow:
         def row(r, text, kp, kv):
             ttk.Label(dlg, text=text).grid(row=r, column=0, sticky="w", padx=6, pady=3)
             ttk.Entry(dlg, textvariable=v[kp], width=55).grid(row=r, column=1, padx=4)
-            cb = ttk.Combobox(dlg, textvariable=v[kv], width=22, state="readonly")
+            cb = ttk.Combobox(dlg, textvariable=v[kv], width=30, state="normal" if kv == "tvar" else "readonly")
             cb.grid(row=r, column=3, padx=4)
             cbs[kv] = cb
 
@@ -220,8 +237,9 @@ class MatchedSnrWindow:
         ttk.Entry(dlg, textvariable=v["label"], width=20).grid(row=0, column=1, sticky="w", padx=4)
         row(1, "VO file (TRAN)", "tpath", "tvar")
         row(2, "Noise file (NOISE, V/sqrt(Hz))", "npath", "nvar")
+        ttk.Label(dlg, text="VO can be an expression, e.g.  V(X1)-V(X2)").grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
         ttk.Label(dlg, text="A .step file gives one run per step (VO and noise with the same number of steps).").grid(
-            row=3, column=0, columnspan=4, sticky="w", padx=6)
+            row=4, column=0, columnspan=4, sticky="w", padx=6)
         for kp, kv in (("tpath", "tvar"), ("npath", "nvar")):
             if v[kp].get():
                 fill(kp, kv)
@@ -233,7 +251,7 @@ class MatchedSnrWindow:
             except Exception as e:
                 messagebox.showerror("Matched filter SNR", str(e), parent=dlg)
         bt = ttk.Frame(dlg)
-        bt.grid(row=4, column=0, columnspan=4, pady=8)
+        bt.grid(row=5, column=0, columnspan=4, pady=8)
         ttk.Button(bt, text="Add", command=ok).pack(side="left", padx=6)
         ttk.Button(bt, text="Cancel", command=dlg.destroy).pack(side="left")
 
@@ -243,6 +261,10 @@ class MatchedSnrWindow:
         if not (tpath and tvar and npath and nvar):
             raise ValueError("Choose the VO and the noise file and variables")
         td, nd = self.loader(tpath), self.loader(npath)
+        if tvar not in td.deps:                               # typed expression, e.g. V(X1)-V(X2)
+            if not self.evalexpr:
+                raise ValueError(f"{tvar} is not a variable of the file")
+            tvar = self.evalexpr(td, tvar)
         vo_c = self.series(td, tvar)[1]
         en_c = self.series(nd, nvar)[1]
         if len(en_c) not in (1, len(vo_c)):
@@ -261,7 +283,7 @@ class MatchedSnrWindow:
         errs = []
         for i, r in enumerate(self.runs):
             try:
-                res = matched_snr(self.vi[0], self.vi[1], *r["vo"], *r["en"], baseline=self.base_v.get())
+                res = matched_snr(self.vi[0], self.vi[1], *r["vo"], *r["en"], baseline=self.base_v.get(), vo_zero=self.zero_window())
                 r["res"] = res
                 note = f"peak at lag {res['lag']:.4g} s"
                 if res["out_frac"] > 0.01:
@@ -275,6 +297,13 @@ class MatchedSnrWindow:
                            _fmt(res.get("snr")), _fmt(res.get("snr_db")), _fmt(res.get("snr_w_db")), note))
         self.err.set("; ".join(errs))
         self.draw()
+
+    def zero_window(self):
+        a, b = self.z0.get().strip(), self.z1.get().strip()
+        if not a or not b:
+            return None
+        from_eng = self.parse
+        return (from_eng(a), from_eng(b))
 
     def remove_run(self):
         for s in self.tv.selection():
