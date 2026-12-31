@@ -110,7 +110,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-31 a"      # raise on every change; shown in the window title
+VERSION = "2026-12-31 b"      # raise on every change; shown in the window title
 
 import numpy as np
 
@@ -3626,6 +3626,9 @@ def run_gui(path=None):
             bf5.pack(side="bottom", fill="x", pady=(3, 0))
             ttk.Button(bf5, text="Eye diagram...", command=lambda: self.open_eye() if self.time_mode
                        else self.open_s21_eye()).pack(side="left", expand=True, fill="x")
+            bf6 = ttk.Frame(left)
+            bf6.pack(side="bottom", fill="x", pady=(3, 0))
+            ttk.Button(bf6, text="Matched filter SNR...", command=self.open_snr).pack(side="left", expand=True, fill="x")
             lf = ttk.Frame(left)
             lf.pack(fill="y", expand=True)
             sb = ttk.Scrollbar(lf, orient="vertical")
@@ -3939,6 +3942,17 @@ def run_gui(path=None):
             eye_view.EyeWindow(self.root, eye_view.Path(self.path).resolve(), curves)
 
         # -- math ---------------------------------------------------------------
+        def open_snr(self):
+            """Matched-filter SNR of a pulse: VI (CSV), VO (TRAN) and the receiver noise density (NOISE) -> matched_snr.py."""
+            try:
+                import matched_snr
+            except ImportError as e:
+                messagebox.showinfo("Matched filter SNR", f"matched_snr.py could not be loaded ({e}).\n"
+                                    "It must be next to rf_viewer.py.")
+                return
+            matched_snr.MatchedSnrWindow(self.root, load_any, build_series, plottable_names,
+                                         cur_path=self.path, cur_data=self.data)
+
         def open_s21_eye(self):
             """Eye of a random pattern through the complex S21 curves (frequency-domain data)."""
             if not self.data:
