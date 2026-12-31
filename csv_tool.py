@@ -21,7 +21,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.ticker import EngFormatter
 
-VERSION = "2027-01-01 a"
+VERSION = "2027-01-01 c"
 
 _SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "meg": 1e6, "g": 1e9, "t": 1e12}
 _NUM = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(meg|mil|[fpnuµmkgt])?[a-z]*\s*$", re.I)
@@ -62,10 +62,14 @@ def read_csv(path):
         parts = [p.strip() for p in (ln.split(sep) if sep else re.split(r"\s+", ln))]
         rows.append(parts)
     header = None
-    try:
-        parse_number(rows[0][0])
-    except ValueError:
-        header, rows = rows[0], rows[1:]
+    while rows:                                              # leading text lines (e.g. "x-axis," / "second,Volt")
+        try:
+            parse_number(rows[0][0])
+            break
+        except ValueError:
+            if sum(1 for p in rows[0] if p) >= 2 or header is None:
+                header = rows[0]
+            rows = rows[1:]
     data, ncol = [], max(len(r) for r in rows[:50]) if rows else 0
     for r in rows:
         if len(r) < 2:
@@ -115,9 +119,62 @@ def mask_of(t, ranges):
     return k
 
 
-def value_of(text, y):
-    """number with SPICE suffix, or one of max min mean first last pp (peak to peak) taken from the trace"""
+def baseline_level(t, y, ranges=None):
+    """The idle level of the graph: the median of the samples outside the ranges (when given), otherwise the median of
+    the samples that stay within 5 % of the full swing of it (repeated a few times, so the pulses do not pull it)."""
+    y = np.asarray(y, float)
+    if ranges:
+        out = ~mask_of(np.asarray(t, float), ranges)
+        if out.sum() >= 5:
+            return float(np.median(y[out]))
+    lv = float(np.median(y))
+    for _ in range(5):
+        swing = np.max(np.abs(y - lv))
+        idle = np.abs(y - lv) <= 0.05 * swing
+        if idle.sum() < 3:
+            break
+        new = float(np.median(y[idle]))
+        if new == lv:
+            break
+        lv = new
+    return lv
+
+
+def detect_ranges(t, y, pct=5.0, margin=None):
+    """pulses = runs of samples further than pct % of the swing from the idle level, widened by `margin` seconds on both
+    sides (blank = 3 samples) and merged when they touch -> [(start, end), ...] at sample times"""
+    t, y = np.asarray(t, float), np.asarray(y, float)
+    lv = baseline_level(t, y)
+    dev = np.abs(y - lv)
+    act = dev > pct / 100.0 * dev.max()
+    if not act.any():
+        return []
+    mg = 3 * float(np.median(np.diff(t))) if margin is None else margin
+    idx = np.flatnonzero(act)
+    runs, s0, prev = [], idx[0], idx[0]
+    for i in idx[1:]:
+        if i != prev + 1:
+            runs.append((s0, prev))
+            s0 = i
+        prev = i
+    runs.append((s0, prev))
+    out = []
+    for a, b in runs:
+        lo, hi = t[a] - mg, t[b] + mg
+        if out and lo <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    snap = lambda x: float(t[int(np.argmin(np.abs(t - x)))])
+    return [(snap(a), snap(b)) for a, b in out]
+
+
+def value_of(text, y, t=None, ranges=None):
+    """number with SPICE suffix, or a value taken from the trace: max min mean first last pp (peak to peak), and
+    base = the idle level (see baseline_level)"""
     s = text.strip().lower()
+    if s == "base":
+        return baseline_level(np.arange(len(y)) if t is None else t, y, ranges)
     words = {"max": np.max, "min": np.min, "mean": np.mean, "pp": np.ptp, "first": lambda v: v[0], "last": lambda v: v[-1]}
     if s in words:
         return float(words[s](y))
@@ -150,6 +207,21 @@ def zero_points(t, y, ranges, inside=True):
     out = y.copy()
     out[k if inside else ~k] = 0.0
     return out
+
+
+def duplicate_times(t):
+    """number of samples whose time is not larger than the previous one (SPICE rejects such a file)"""
+    return int(np.sum(np.diff(np.asarray(t, float)) <= 0))
+
+
+def rebuild_time(t):
+    """Uniform time axis between the first and last time, for files whose time column was rounded (e.g. 3 digits).
+    -> (new t, largest change)"""
+    t = np.asarray(t, float)
+    if t.size < 3:
+        raise ValueError("too few points")
+    new = np.linspace(t[0], t[-1], t.size)
+    return new, float(np.max(np.abs(new - t)))
 
 
 def crop(t, y, a, b):
@@ -189,6 +261,7 @@ class CsvTool:
         self.op_v, self.val_v, self.scope_v = tk.StringVar(value="*"), tk.StringVar(), tk.StringVar(value="whole graph")
         self.pad0_v, self.pad1_v, self.step_v = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.mk_v, self.info_v = tk.StringVar(), tk.StringVar()
+        self.thr_v, self.mar_v = tk.StringVar(value="5"), tk.StringVar()
         left = ttk.Frame(root, width=330)
         left.pack(side="left", fill="y", padx=6, pady=6)
         left.pack_propagate(False)
@@ -223,17 +296,30 @@ class CsvTool:
         ttk.Combobox(r, textvariable=self.scope_v, width=14, state="readonly",
                      values=["whole graph", "inside ranges", "outside ranges"]).pack(side="left")
         ttk.Button(r, text="Apply", command=self.do_arith).pack(side="left", padx=3)
-        ttk.Label(of, text="value: 2.5, 10m, or max min mean first last pp of the graph", foreground="#555").pack(anchor="w", padx=3)
+        ttk.Label(of, text="value: 2.5, 10m, or base (idle level) max min mean first last pp", foreground="#555").pack(anchor="w", padx=3)
         r = ttk.Frame(of)
         r.pack(fill="x", padx=3, pady=3)
         ttk.Button(r, text="Zero inside ranges", command=lambda: self.do_zero(True)).pack(side="left", expand=True, fill="x")
         ttk.Button(r, text="Zero outside ranges", command=lambda: self.do_zero(False)).pack(side="left", expand=True, fill="x")
 
+        af = ttk.LabelFrame(left, text="Pulses / idle level")
+        af.pack(fill="x", pady=4)
+        r = ttk.Frame(af)
+        r.pack(fill="x", padx=3, pady=3)
+        ttk.Label(r, text="threshold %").pack(side="left")
+        ttk.Entry(r, textvariable=self.thr_v, width=5).pack(side="left", padx=2)
+        ttk.Label(r, text="margin").pack(side="left")
+        ttk.Entry(r, textvariable=self.mar_v, width=8).pack(side="left", padx=2)
+        ttk.Label(r, text="(blank = 3 samples)").pack(side="left")
+        ttk.Button(af, text="Auto-mark the pulses", command=self.do_automark).pack(fill="x", padx=3, pady=1)
+        ttk.Button(af, text="Auto clean: mark pulses, subtract idle level, zero outside",
+                   command=self.do_autoclean).pack(fill="x", padx=3, pady=1)
         sf = ttk.LabelFrame(left, text="Time")
         sf.pack(fill="x", pady=4)
         ttk.Button(sf, text="Split every range into a graph of its own", command=self.do_split).pack(fill="x", padx=3, pady=1)
         ttk.Button(sf, text="Crop: keep first marker .. last marker", command=self.do_crop).pack(fill="x", padx=3, pady=1)
         ttk.Button(sf, text="Start the time at 0", command=self.do_shift).pack(fill="x", padx=3, pady=1)
+        ttk.Button(sf, text="Rebuild a uniform time (rounded / repeated times)", command=self.do_rebuild).pack(fill="x", padx=3, pady=1)
         pf = ttk.LabelFrame(left, text="Add zeros")
         pf.pack(fill="x", pady=4)
         r = ttk.Frame(pf)
@@ -294,6 +380,10 @@ class CsvTool:
         self.root.title(f"CSV tool for SPICE {VERSION} - {os.path.basename(path)}")
         self.refresh_list()
         self.redraw()
+        n = duplicate_times(t)
+        if n:
+            messagebox.showinfo("CSV tool", f"{n} time points repeat the previous time (the time column is rounded).\n"
+                                "SPICE rejects such a file; use 'Rebuild a uniform time' if the sampling is uniform.")
 
     def refresh_list(self):
         self.lb.delete(0, "end")
@@ -415,7 +505,7 @@ class CsvTool:
             if scope != "all" and not self.ranges():
                 raise ValueError("Mark at least two points (a range) first")
             G = self.G
-            G["y"] = apply_y(G["t"], G["y"], self.op_v.get(), value_of(self.val_v.get(), G["y"]), scope, self.ranges())
+            G["y"] = apply_y(G["t"], G["y"], self.op_v.get(), value_of(self.val_v.get(), G["y"], G["t"], self.ranges()), scope, self.ranges())
         self.run(f)
 
     def do_zero(self, inside):
@@ -424,6 +514,32 @@ class CsvTool:
                 raise ValueError("Mark at least two points (a range) first")
             G = self.G
             G["y"] = zero_points(G["t"], G["y"], self.ranges(), inside)
+        self.run(f)
+
+    def detect(self):
+        G = self.G
+        pct = parse_number(self.thr_v.get()) if self.thr_v.get().strip() else 5.0
+        mg = parse_number(self.mar_v.get()) if self.mar_v.get().strip() else None
+        rg = detect_ranges(G["t"], G["y"], pct, mg)
+        if not rg:
+            raise ValueError("No pulse found; lower the threshold")
+        return rg
+
+    def do_automark(self):
+        def f():
+            self.G["markers"] = [m for a, b in self.detect() for m in (a, b)]
+        self.run(f)
+
+    def do_autoclean(self):
+        """one undo step: pulses marked (unless already marked), the idle level subtracted, everything outside the ranges = 0"""
+        def f():
+            G = self.G
+            if len(G["markers"]) < 2:
+                G["markers"] = [m for a, b in self.detect() for m in (a, b)]
+            rg = self.ranges()
+            lv = baseline_level(G["t"], G["y"], rg)
+            G["y"] = zero_points(G["t"], G["y"] - lv, rg, inside=False)
+            self.info_v.set(f"idle level removed: {lv:.6g}")
         self.run(f)
 
     def do_crop(self):
@@ -435,6 +551,17 @@ class CsvTool:
             G["t"], G["y"] = crop(G["t"], G["y"], min(m), max(m))
             G["markers"] = []
             G["t"] = G["t"] - G["t"][0]
+        self.run(f)
+
+    def do_rebuild(self):
+        def f():
+            G = self.G
+            new, dev = rebuild_time(G["t"])
+            step = new[1] - new[0]
+            if dev > 0.006 * max(abs(G["t"][0]), abs(G["t"][-1])) + 0.5 * step:     # more than 3-digit rounding explains
+                raise ValueError(f"The time steps are not uniform (largest change would be {dev:.3g} s, step {step:.3g} s); not rebuilt")
+            G["t"] = new
+            self.info_v.set(f"time rebuilt with a uniform step of {step:.6g} s (largest change {dev:.3g} s)")
         self.run(f)
 
     def do_shift(self):
@@ -503,6 +630,10 @@ class CsvTool:
 
     def _write(self, path, nm):
         G = self.g[nm]
+        n = duplicate_times(G["t"])
+        if n and not messagebox.askyesno("CSV tool", f"{nm}: {n} time points are not larger than the previous one (SPICE will "
+                                         "reject this file).\nUse 'Rebuild a uniform time' first.\n\nSave anyway?"):
+            return
         try:
             write_csv(path, G["t"], G["y"], self.sep(), ["time", nm] if self.hdr_v.get() else None, True)
         except Exception as e:
@@ -531,7 +662,8 @@ class CsvTool:
         ax.grid(True, alpha=0.3)
         dts = np.diff(t)
         self.info_v.set(f"{t.size} points, time {t[0]:.6g} .. {t[-1]:.6g} s, step {np.min(dts):.4g} .. {np.max(dts):.4g} s, "
-                        f"y {np.min(y):.5g} .. {np.max(y):.5g}   |  ranges: {len(self.ranges())}")
+                        f"y {np.min(y):.5g} .. {np.max(y):.5g}, idle level {baseline_level(t, y, self.ranges()):.5g}"
+                        f"   |  ranges: {len(self.ranges())}")
         self.fig.tight_layout()
         self.cv.draw_idle()
 
