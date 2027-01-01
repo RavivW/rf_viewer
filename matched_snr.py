@@ -18,6 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
+from matplotlib.ticker import EngFormatter
 
 MAX_GRID = 1 << 22
 
@@ -96,6 +97,11 @@ def matched_snr(t_vi, vi, t_vo, vo, f_n, en, baseline=True, vo_zero=None):
     db = lambda r: 20 * np.log10(r) if r and r > 0 else np.nan
     return dict(S=S, N=N, snr=snr, snr_db=db(snr), snr_w=snr_w, snr_w_db=db(snr_w), lag=lag, out_frac=out,
                 vin_max=float(top), t_vin=t_vi - t_vi[0], vin=vin, t_vo=t_vo - t_vo[0] + lag, vo=vo)
+
+
+def step_tag(label, i):
+    """'V(out) [cd=100n]' -> 'cd=100n';  a curve without a tag -> its number"""
+    return label.rsplit("[", 1)[1].rstrip("]") if "[" in label else str(i + 1)
 
 
 def _fmt(v):
@@ -199,7 +205,6 @@ class MatchedSnrWindow:
         dlg.title("Add run")
         dlg.transient(self.win)
         v = {k: tk.StringVar() for k in ("label", "tpath", "tvar", "npath", "nvar")}
-        v["label"].set(str(len(self.runs) + 1))
         if self.cur_path and self.cur_data is not None:
             dn = self.names(self.cur_data)
             if any("onoise" in n.lower() for n in dn):
@@ -207,24 +212,36 @@ class MatchedSnrWindow:
             else:
                 v["tpath"].set(self.cur_path)
         cbs = {}
+        cache = {"data": {}, "vo": None, "en": None}          # loaded files; the VO / noise curves of the chosen variables
+        status = tk.StringVar()
+
+        def data_of(path):
+            if path not in cache["data"]:
+                cache["data"][path] = self.loader(path)
+            return cache["data"][path]
 
         def row(r, text, kp, kv):
             ttk.Label(dlg, text=text).grid(row=r, column=0, sticky="w", padx=6, pady=3)
             ttk.Entry(dlg, textvariable=v[kp], width=55).grid(row=r, column=1, padx=4)
             cb = ttk.Combobox(dlg, textvariable=v[kv], width=30, state="normal" if kv == "tvar" else "readonly")
             cb.grid(row=r, column=3, padx=4)
+            cb.bind("<<ComboboxSelected>>", lambda e: refresh_steps())
+            if kv == "tvar":
+                cb.bind("<Return>", lambda e: refresh_steps())
+                cb.bind("<FocusOut>", lambda e: refresh_steps())
             cbs[kv] = cb
 
             def pick():
                 p = filedialog.askopenfilename(parent=dlg)
                 if p:
                     v[kp].set(p)
+                    cache["data"].pop(p, None)
                     fill(kp, kv)
             ttk.Button(dlg, text="Browse...", command=pick).grid(row=r, column=2)
 
         def fill(kp, kv):
             try:
-                d = self.loader(v[kp].get())
+                d = data_of(v[kp].get())
                 nm = self.names(d)
                 cbs[kv]["values"] = nm
                 pref = [n for n in nm if (n.lower() == "v(onoise) [rthz]" or n.lower() == "v(onoise_spectrum) [rthz]")] \
@@ -232,49 +249,110 @@ class MatchedSnrWindow:
                 v[kv].set((pref or nm)[0] if nm else "")
             except Exception as e:
                 messagebox.showerror("Matched filter SNR", str(e), parent=dlg)
+                return
+            refresh_steps()
 
-        ttk.Label(dlg, text="Label (e.g. bandwidth)").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        def curves(path, var, expr_ok):
+            d = data_of(path)
+            if var not in d.deps:                             # typed expression, e.g. V(X1)-V(X2)
+                if not (expr_ok and self.evalexpr):
+                    raise ValueError(f"{var} is not a variable of the file")
+                var = self.evalexpr(d, var)
+            return self.series(d, var)[1]
+
+        def refresh_steps():
+            cache["vo"] = cache["en"] = None
+            lb.delete(0, "end")
+            status.set("")
+            if not (v["tpath"].get() and v["tvar"].get() and v["npath"].get() and v["nvar"].get()):
+                return
+            try:
+                vo_c, en_c = curves(v["tpath"].get(), v["tvar"].get(), True), curves(v["npath"].get(), v["nvar"].get(), False)
+            except Exception as e:
+                status.set(str(e))
+                return
+            if len(en_c) not in (1, len(vo_c)):
+                status.set(f"VO has {len(vo_c)} steps but the noise has {len(en_c)}: they must be the same number")
+                return
+            cache["vo"], cache["en"] = vo_c, en_c
+            for i, c in enumerate(vo_c):
+                lb.insert("end", f"{i + 1}:  {step_tag(c[0], i)}")
+            lb.selection_set(0, "end")
+            status.set(f"{len(vo_c)} step(s) in VO, {len(en_c)} in the noise: step i of the VO goes with step i of the noise"
+                       if len(en_c) > 1 else f"{len(vo_c)} step(s) in VO, one noise curve for all")
+
+        ttk.Label(dlg, text="Label (blank = the step values)").grid(row=0, column=0, sticky="w", padx=6, pady=3)
         ttk.Entry(dlg, textvariable=v["label"], width=20).grid(row=0, column=1, sticky="w", padx=4)
         row(1, "VO file (TRAN)", "tpath", "tvar")
         row(2, "Noise file (NOISE, V/sqrt(Hz))", "npath", "nvar")
         ttk.Label(dlg, text="VO can be an expression, e.g.  V(X1)-V(X2)").grid(row=3, column=0, columnspan=4, sticky="w", padx=6)
-        ttk.Label(dlg, text="A .step file gives one run per step (VO and noise with the same number of steps).").grid(
-            row=4, column=0, columnspan=4, sticky="w", padx=6)
+        ttk.Label(dlg, text="Steps to use (a .step file holds several runs; select one or more):").grid(
+            row=4, column=0, columnspan=4, sticky="w", padx=6, pady=(6, 0))
+        lf = ttk.Frame(dlg)
+        lf.grid(row=5, column=0, columnspan=3, sticky="we", padx=6)
+        sb = ttk.Scrollbar(lf, orient="vertical")
+        lb = tk.Listbox(lf, selectmode="extended", exportselection=False, height=9, yscrollcommand=sb.set)
+        sb.config(command=lb.yview)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        sf = ttk.Frame(dlg)
+        sf.grid(row=5, column=3, sticky="n", padx=4)
+        ttk.Button(sf, text="Select all", command=lambda: lb.selection_set(0, "end")).pack(fill="x", pady=1)
+        ttk.Button(sf, text="Select none", command=lambda: lb.selection_clear(0, "end")).pack(fill="x", pady=1)
+        ttk.Label(dlg, textvariable=status, foreground="#555", wraplength=760, justify="left").grid(
+            row=6, column=0, columnspan=4, sticky="w", padx=6, pady=2)
         for kp, kv in (("tpath", "tvar"), ("npath", "nvar")):
             if v[kp].get():
                 fill(kp, kv)
 
         def ok():
             try:
-                self.compute_run(v["label"].get(), v["tpath"].get(), v["tvar"].get(), v["npath"].get(), v["nvar"].get())
+                if cache["vo"] is None:
+                    refresh_steps()
+                if cache["vo"] is None:
+                    raise ValueError(status.get() or "Choose the VO and the noise file and variables")
+                picks = list(lb.curselection())
+                if not picks:
+                    raise ValueError("Select at least one step")
+                self.add_curves(v["label"].get().strip(), cache["vo"], cache["en"], picks)
                 dlg.destroy()
             except Exception as e:
                 messagebox.showerror("Matched filter SNR", str(e), parent=dlg)
         bt = ttk.Frame(dlg)
-        bt.grid(row=5, column=0, columnspan=4, pady=8)
+        bt.grid(row=7, column=0, columnspan=4, pady=8)
         ttk.Button(bt, text="Add", command=ok).pack(side="left", padx=6)
         ttk.Button(bt, text="Cancel", command=dlg.destroy).pack(side="left")
 
-    def compute_run(self, label, tpath, tvar, npath, nvar):
+    def add_curves(self, label, vo_c, en_c, picks):
+        """runs for the chosen steps: step i of VO with step i of the noise (or the single noise curve)"""
         if self.vi is None:
             raise ValueError("Load VI first")
-        if not (tpath and tvar and npath and nvar):
-            raise ValueError("Choose the VO and the noise file and variables")
-        td, nd = self.loader(tpath), self.loader(npath)
-        if tvar not in td.deps:                               # typed expression, e.g. V(X1)-V(X2)
-            if not self.evalexpr:
-                raise ValueError(f"{tvar} is not a variable of the file")
-            tvar = self.evalexpr(td, tvar)
-        vo_c = self.series(td, tvar)[1]
-        en_c = self.series(nd, nvar)[1]
-        if len(en_c) not in (1, len(vo_c)):
-            raise ValueError(f"VO has {len(vo_c)} curves but the noise has {len(en_c)}")
-        for i, (lb, x, y) in enumerate(vo_c):
+        for i in picks:
+            lb_, x, y = vo_c[i]
             en = en_c[0] if len(en_c) == 1 else en_c[i]
-            name = label if len(vo_c) == 1 else f"{label} {lb.split('[')[-1].rstrip(']') if '[' in lb else i + 1}"
-            self.runs.append(dict(label=name, vo=(np.real(np.asarray(x, float)), np.real(np.asarray(y))),
+            tag = step_tag(lb_, i) if len(vo_c) > 1 else ""
+            name = (f"{label} {tag}".strip() if label else tag) or str(len(self.runs) + 1)
+            xv, xn = None, ""
+            if "=" in tag and "," not in tag:                  # one stepped parameter: its value is the x of the SNR graph
+                try:
+                    xn, xs = tag.split("=", 1)
+                    xv = self.parse(xs)
+                except Exception:
+                    xv = None
+            self.runs.append(dict(label=name, x=xv, xname=xn.strip(),
+                                  vo=(np.real(np.asarray(x, float)), np.real(np.asarray(y))),
                                   en=(np.real(np.asarray(en[1], float)), np.abs(np.asarray(en[2])))))
         self.recalc()
+
+    def compute_run(self, label, tpath, tvar, npath, nvar):
+        """all steps of one VO / noise pair (kept for scripts)"""
+        td, nd = self.loader(tpath), self.loader(npath)
+        if tvar not in td.deps:
+            tvar = self.evalexpr(td, tvar)
+        vo_c, en_c = self.series(td, tvar)[1], self.series(nd, nvar)[1]
+        if len(en_c) not in (1, len(vo_c)):
+            raise ValueError(f"VO has {len(vo_c)} curves but the noise has {len(en_c)}")
+        self.add_curves(label, vo_c, en_c, list(range(len(vo_c))))
 
     def recalc(self):
         self.tv.delete(*self.tv.get_children())
@@ -334,18 +412,25 @@ class MatchedSnrWindow:
             ax1.legend(fontsize=8)
             ax1.grid(True, alpha=0.3)
         if good:
-            try:
-                xs = [float(r["label"]) for r in good]
-            except ValueError:
-                xs = list(range(len(good)))
-                ax2.set_xticks(xs)
-                ax2.set_xticklabels([r["label"] for r in good])
+            xlabel = "run"
+            if all(r.get("x") is not None for r in good):
+                xs = [r["x"] for r in good]
+                xlabel = good[0].get("xname") or "run"
+            else:
+                try:
+                    xs = [float(r["label"]) for r in good]
+                except ValueError:
+                    xs = list(range(len(good)))
+                    ax2.set_xticks(xs)
+                    ax2.set_xticklabels([r["label"] for r in good])
             o = np.argsort(xs)
             xs = np.asarray(xs)[o]
             ax2.plot(xs, [good[i]["res"]["snr_db"] for i in o], "o-", label="matched filter")
             ax2.plot(xs, [good[i]["res"]["snr_w_db"] for i in o], "s--", label="whitened")
             ax2.set_ylabel("SNR (power) [dB]")
-            ax2.set_xlabel("run")
+            if all(r.get("x") is not None for r in good):
+                ax2.xaxis.set_major_formatter(EngFormatter())
+            ax2.set_xlabel(xlabel)
             ax2.legend(fontsize=8)
             ax2.grid(True, alpha=0.3)
         self.fig.tight_layout()
