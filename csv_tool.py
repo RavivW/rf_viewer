@@ -21,7 +21,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.ticker import EngFormatter
 
-VERSION = "2027-01-01 d"
+VERSION = "2027-01-01 e"
 
 _SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "meg": 1e6, "g": 1e9, "t": 1e12}
 _NUM = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(meg|mil|[fpnuµmkgt])?[a-z]*\s*$", re.I)
@@ -254,7 +254,10 @@ class CsvTool:
         root.title(f"CSV tool for SPICE {VERSION}")
         root.geometry("1250x800")
         self.g = {}                                  # name -> dict(t, y, hist, markers)
-        self.cur = None
+        self.cur = None                              # the graph the operations and the markers work on
+        self.shown = []                              # names of the graphs drawn (the selection in the list)
+        self.view_v = tk.StringVar(value="Overlay")
+        self.axmap = {}
         self.src = None
         self.sep_v = tk.StringVar(value="comma")
         self.hdr_v = tk.BooleanVar(value=False)
@@ -266,10 +269,18 @@ class CsvTool:
         left.pack(side="left", fill="y", padx=6, pady=6)
         left.pack_propagate(False)
         ttk.Button(left, text="Open CSV...", command=self.open_file).pack(fill="x")
-        ttk.Label(left, text="Graphs (one per Y column)").pack(anchor="w", pady=(6, 0))
-        self.lb = tk.Listbox(left, height=6, exportselection=False)
+        ttk.Label(left, text="Graphs (click = show / hide; the last clicked is the active one)").pack(anchor="w", pady=(6, 0))
+        self.lb = tk.Listbox(left, height=6, exportselection=False, selectmode="multiple")
         self.lb.pack(fill="x")
         self.lb.bind("<<ListboxSelect>>", lambda e: self.select_from_list())
+        vr = ttk.Frame(left)
+        vr.pack(fill="x", pady=2)
+        ttk.Label(vr, text="View").pack(side="left")
+        cbv = ttk.Combobox(vr, textvariable=self.view_v, values=["Overlay", "Stacked"], width=9, state="readonly")
+        cbv.pack(side="left", padx=3)
+        cbv.bind("<<ComboboxSelected>>", lambda e: self.redraw())
+        ttk.Button(vr, text="Show all", command=self.show_all).pack(side="left", padx=2)
+        ttk.Button(vr, text="Active only", command=self.show_active).pack(side="left")
         r = ttk.Frame(left)
         r.pack(fill="x", pady=2)
         for txt, cmd in (("Duplicate", self.duplicate), ("Rename...", self.rename), ("Remove", self.remove)):
@@ -346,7 +357,6 @@ class CsvTool:
         right = ttk.Frame(root)
         right.pack(side="left", fill="both", expand=True)
         self.fig = Figure(figsize=(8, 6), dpi=100)
-        self.ax = self.fig.add_subplot(111)
         self.cv = FigureCanvasTkAgg(self.fig, master=right)
         self.tb = NavigationToolbar2Tk(self.cv, right)
         self.tb.pack(fill="x")
@@ -377,6 +387,7 @@ class CsvTool:
         for nm, y in ys.items():
             self.g[nm] = dict(t=t.copy(), y=y, hist=[], markers=[])
         self.cur = next(iter(self.g))
+        self.shown = [self.cur]
         self.root.title(f"CSV tool for SPICE {VERSION} - {os.path.basename(path)}")
         self.refresh_list()
         self.redraw()
@@ -386,17 +397,38 @@ class CsvTool:
                                 "SPICE rejects such a file; use 'Rebuild a uniform time' if the sampling is uniform.")
 
     def refresh_list(self):
+        self.shown = [n for n in self.g if n in self.shown] or ([self.cur] if self.cur else [])
         self.lb.delete(0, "end")
         for i, nm in enumerate(self.g):
             self.lb.insert("end", nm)
-            if nm == self.cur:
+            if nm in self.shown:
                 self.lb.selection_set(i)
+            if nm == self.cur:
+                self.lb.activate(i)
 
     def select_from_list(self):
-        s = self.lb.curselection()
-        if s:
-            self.cur = list(self.g)[s[0]]
-            self.redraw()
+        names = list(self.g)
+        sel = [names[i] for i in self.lb.curselection()]
+        clicked = names[self.lb.index("active")] if names else None
+        if clicked in sel:
+            self.cur = clicked                              # a graph that was switched on becomes the active one
+        elif self.cur not in sel:
+            self.cur = sel[0] if sel else clicked           # the active one was switched off
+        if not sel and self.cur:
+            sel = [self.cur]
+        self.shown = [n for n in names if n in sel]
+        self.refresh_list()
+        self.redraw()
+
+    def show_all(self):
+        self.shown = list(self.g)
+        self.refresh_list()
+        self.redraw()
+
+    def show_active(self):
+        self.shown = [self.cur] if self.cur else []
+        self.refresh_list()
+        self.redraw()
 
     def duplicate(self):
         if not self.G:
@@ -407,6 +439,7 @@ class CsvTool:
             nm = f"{self.cur}_copy{n}"
         G = self.G
         self.g[nm] = dict(t=G["t"].copy(), y=G["y"].copy(), hist=[], markers=list(G["markers"]))
+        self.shown.append(nm)
         self.cur = nm
         self.refresh_list()
         self.redraw()
@@ -417,6 +450,7 @@ class CsvTool:
         nm = simpledialog.askstring("Rename", "New name:", initialvalue=self.cur, parent=self.root)
         if nm and nm != self.cur and nm not in self.g:
             self.g = {(nm if k == self.cur else k): v for k, v in self.g.items()}
+            self.shown = [nm if k == self.cur else k for k in self.shown]
             self.cur = nm
             self.refresh_list()
             self.redraw()
@@ -425,7 +459,8 @@ class CsvTool:
         if not self.G:
             return
         del self.g[self.cur]
-        self.cur = next(iter(self.g), None)
+        self.shown = [n for n in self.shown if n != self.cur]
+        self.cur = self.shown[0] if self.shown else next(iter(self.g), None)
         self.refresh_list()
         self.redraw()
 
@@ -446,8 +481,12 @@ class CsvTool:
         return float(t[int(np.argmin(np.abs(t - x)))])
 
     def on_click(self, ev):
-        if not self.G or ev.inaxes is not self.ax or ev.xdata is None or self.tb.mode:
+        name = self.axmap.get(ev.inaxes)
+        if not self.G or name is None or ev.xdata is None or self.tb.mode:
             return
+        if name != self.cur:                                  # a click in another panel makes that graph the active one
+            self.cur = name
+            self.refresh_list()
         if ev.button == 1:
             self.G["markers"].append(self.snap(ev.xdata))
         elif ev.button == 3 and self.G["markers"]:
@@ -641,27 +680,51 @@ class CsvTool:
 
     # ---- drawing
     def redraw(self):
-        ax = self.ax
-        ax.clear()
-        G = self.G
+        self.fig.clear()
+        self.axmap = {}
         self.mlb.delete(0, "end")
+        G = self.G
         if not G:
-            ax.text(0.5, 0.5, "Open a CSV file", ha="center", va="center", transform=ax.transAxes)
+            self.fig.add_subplot(111).text(0.5, 0.5, "Open a CSV file", ha="center", va="center")
             self.cv.draw_idle()
             return
-        t, y = G["t"], G["y"]
-        ax.plot(t, y, ".-", ms=3, lw=1)
-        for a, b in self.ranges():
-            ax.axvspan(a, b, color="orange", alpha=0.2)
+        names = [n for n in self.g if n in self.shown] or [self.cur]
+        stacked = self.view_v.get() == "Stacked" and len(names) > 1
+        if stacked:
+            axes = list(self.fig.subplots(len(names), 1, sharex=True, squeeze=False)[:, 0])
+            for ax, nm in zip(axes, names):
+                self.axmap[ax] = nm
+        else:
+            ax0 = self.fig.add_subplot(111)
+            axes = [ax0] * len(names)
+            self.axmap[ax0] = self.cur
+        for k, (ax, nm) in enumerate(zip(axes, names)):
+            H = self.g[nm]
+            act = nm == self.cur
+            if stacked or act:
+                ax.plot(H["t"], H["y"], ".-", ms=3, lw=1.2 if act else 0.9, label=nm, color=f"C{k % 10}")
+            else:
+                ax.plot(H["t"], H["y"], "-", lw=0.9, alpha=0.75, label=nm, color=f"C{k % 10}")
+            if stacked or act:                                # ranges and markers: each panel its own, overlay: the active one
+                for a, b in pairs(H["markers"]):
+                    ax.axvspan(a, b, color="orange", alpha=0.2 if act else 0.1)
+                for i, m in enumerate(sorted(H["markers"]), 1):
+                    ax.axvline(m, color="r", lw=0.8 if act else 0.5)
+                    ax.annotate(str(i), (m, 1), xycoords=("data", "axes fraction"), color="r", fontsize=8, va="top")
+            if stacked:
+                ax.set_ylabel(nm + ("  (active)" if act else ""), fontsize=8, fontweight="bold" if act else "normal")
+            ax.grid(True, alpha=0.3)
         for i, m in enumerate(sorted(G["markers"]), 1):
-            ax.axvline(m, color="r", lw=0.8)
-            ax.annotate(str(i), (m, 1), xycoords=("data", "axes fraction"), color="r", fontsize=8, va="top")
             self.mlb.insert("end", f"{i}:  {m:.9g} s")
+        ax = axes[-1]
         ax.xaxis.set_major_formatter(EngFormatter(unit="s"))
-        ax.set_title(self.cur)
-        ax.grid(True, alpha=0.3)
+        if not stacked:
+            ax.set_title(self.cur + ("" if len(names) == 1 else f"   (active; {len(names)} graphs shown)"))
+            if len(names) > 1:
+                ax.legend(fontsize=8)
+        t, y = G["t"], G["y"]
         dts = np.diff(t)
-        self.info_v.set(f"{t.size} points, time {t[0]:.6g} .. {t[-1]:.6g} s, step {np.min(dts):.4g} .. {np.max(dts):.4g} s, "
+        self.info_v.set(f"active: {self.cur} | {t.size} points, time {t[0]:.6g} .. {t[-1]:.6g} s, step {np.min(dts):.4g} .. {np.max(dts):.4g} s, "
                         f"y {np.min(y):.5g} .. {np.max(y):.5g}, idle level {baseline_level(t, y, self.ranges()):.5g}"
                         f"   |  ranges: {len(self.ranges())}")
         self.fig.tight_layout()

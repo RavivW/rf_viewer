@@ -48,7 +48,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - `rf_viewer.py` – the viewer (the `VERSION` line at the top is shown in the window title)
 - `matched_snr.py` – matched-filter SNR window
 - `eye_view.py`, `eye_s21.py`, `eye_tdecq.py`, `tdecq.py` – eye diagram / TDECQ windows (from TRAN data or from complex S21)
-- `csv_tool.py` – stand-alone editor for time-domain CSV files that SPICE cannot read (negative time): one graph per Y column, markers (click) define ranges / pulses; Y arithmetic, zero inside / outside the ranges, split pulses into graphs, crop, add zeros at the start / end; saves CSV with the time starting at 0 and the original steps (`python csv_tool.py [file.csv]`)
+- `csv_tool.py` – stand-alone editor for time-domain CSV files that SPICE cannot read (negative time): one graph per Y column, markers (click) define ranges / pulses; Y arithmetic, zero inside / outside the ranges, split pulses into graphs, crop, add zeros at the start / end, idle level and automatic pulse detection; several graphs can be shown together (overlay or stacked); saves CSV with the time starting at 0 and the original steps (`python csv_tool.py [file.csv]`)
 - `s3p_to_s2p.py` – converts a 3-port Touchstone file to 2-port
 - `rf_viewer.ico` – icon
 
