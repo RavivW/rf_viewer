@@ -33,6 +33,8 @@ Time-domain (TRAN) data: the menus switch automatically (no dB/phase/Smith optio
     visible time window and follows your zoom; click two points to read dt, 1/dt and dV.
 FFT (TRAN, button in the time-domain bar): spectrum of the selected curves over the visible time window, window
     functions, THD and harmonics (dBc); handles the simulator's non-uniform time steps.
+    The FFT window has zoom (drag a rectangle, wheel; Ctrl = X only, Shift = Y only) and cursors A / B (right click, drag a
+    line, Max / Min jump) with a table of the values at A and B and their difference.
 Variable list: names you gave (V(out), I(R1) ...) first in ABC order, automatic nodes (n001, 1, 2 ...) after them; the
     "Filter" box above the list shows only names that contain all typed words (Select all / Clear act on the shown names).
     Nothing is selected when a file is opened; Reload keeps the selection.
@@ -110,7 +112,7 @@ import os
 import re
 import sys
 
-VERSION = "2026-12-31 c"      # raise on every change; shown in the window title
+VERSION = "2027-01-01 a"      # raise on every change; shown in the window title
 
 import numpy as np
 
@@ -3816,16 +3818,116 @@ def run_gui(path=None):
                 tab.column(c, width=w, anchor="w" if c in ("c", "h") else "e")
             tab.pack(side="bottom", fill="x", padx=6, pady=4)
 
+            # cursors A / B: right click places / moves, a line can be dragged; the table gives the values and the difference
+            cur, cart, spec = [None, None], [], []
+            rb, drag = {"s": None}, {"k": None}
+            v_cur, cinfo = tk.StringVar(value="A"), tk.StringVar()
+            ctab = ttk.Treeview(dlg, columns=("c", "a", "b", "d"), show="headings", height=3)
+            for c, h, w in (("c", "Curve", 260), ("a", "Value at A", 140), ("b", "Value at B", 140), ("d", "B - A", 140)):
+                ctab.heading(c, text=h)
+                ctab.column(c, width=w, anchor="w" if c == "c" else "e")
+            ctab.pack(side="bottom", fill="x", padx=6)
+            cbar = ttk.Frame(dlg)
+            cbar.pack(side="bottom", fill="x", padx=6, pady=(2, 0))
+            ttk.Label(cbar, text="Cursor").pack(side="left")
+            ttk.Combobox(cbar, textvariable=v_cur, values=["A", "B"], state="readonly", width=3).pack(side="left", padx=3)
+            ttk.Button(cbar, text="Max", width=6, command=lambda: jump("max")).pack(side="left", padx=2)
+            ttk.Button(cbar, text="Min", width=6, command=lambda: jump("min")).pack(side="left", padx=2)
+            ttk.Button(cbar, text="Clear cursors", command=lambda: clear_cur()).pack(side="left", padx=8)
+            ttk.Button(cbar, text="Full view", command=lambda: compute()).pack(side="left", padx=2)
+            ttk.Label(cbar, textvariable=cinfo).pack(side="left", padx=10)
+
             canvas = FigureCanvasTkAgg(fig, master=dlg)
-            tb = NavigationToolbar2Tk(canvas, dlg)
+            tb = NavigationToolbar2Tk(canvas, dlg, pack_toolbar=False)
             tb.update()
+            tb.pack(side="top", fill="x")
             canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
             note = {"a": None}
+
+            fmt_f = lambda v: EngFormatter(unit="Hz", places=5, sep="")(v)
+            fmt_a = lambda v: f"{v:.4g} dB" if v_db.get() else EngFormatter(places=4, sep="")(v)
+
+            def fill_ctab():
+                sel = ctab.selection()
+                ctab.delete(*ctab.get_children())
+                xa, xb = cur
+                if xa is None and xb is None:
+                    cinfo.set("")
+                    return
+                head = "A: " + ("-" if xa is None else fmt_f(xa)) + "     B: " + ("-" if xb is None else fmt_f(xb))
+                if xa is not None and xb is not None:
+                    head += f"     Δf = {fmt_f(abs(xb - xa))}"
+                    if xa > 0 and xb > 0:
+                        head += f"   (B/A = {max(xa, xb) / min(xa, xb):.4g}x = {abs(np.log2(xb / xa)):.3g} oct)"
+                cinfo.set(head)
+                for i, (lb, f, yy) in enumerate(spec):
+                    ok = np.isfinite(yy)
+                    v = [None if (c is None or not ok.any() or c < f[ok][0] or c > f[ok][-1])
+                         else float(np.interp(c, f[ok], yy[ok])) for c in (xa, xb)]
+                    d = None if None in v else v[1] - v[0]
+                    ctab.insert("", "end", iid=str(i), values=(
+                        lb, "-" if v[0] is None else fmt_a(v[0]), "-" if v[1] is None else fmt_a(v[1]),
+                        "-" if d is None else (f"{d:.4g} dB" if v_db.get() else EngFormatter(places=4, sep="")(d))))
+                if sel and ctab.exists(sel[0]):
+                    ctab.selection_set(sel[0])
+                ctab.configure(height=max(1, min(len(spec), 5)))
+
+            def draw_cur():
+                for a in cart:
+                    try:
+                        a.remove()
+                    except Exception:
+                        pass
+                cart.clear()
+                xl, yl = ax.get_xlim(), ax.get_ylim()
+                for k, (nm, col) in enumerate(zip("AB", ("#d62728", "#2ca02c"))):
+                    if cur[k] is None:
+                        continue
+                    cart.append(ax.axvline(cur[k], color=col, lw=1.3, ls="--", label="_cursor" + nm))
+                    cart.append(ax.text(cur[k], 1.0, nm, transform=ax.get_xaxis_transform(), color=col,
+                                        ha="center", va="bottom", fontweight="bold"))
+                ax.set_xlim(xl)                               # a cursor must never change the view
+                ax.set_ylim(yl)
+                fill_ctab()
+                canvas.draw_idle()
+
+            def clear_cur():
+                cur[0] = cur[1] = None
+                draw_cur()
+
+            def nearest_cur(px):
+                best = None
+                for k, x in enumerate(cur):
+                    if x is None:
+                        continue
+                    p = ax.transData.transform((x, 0))[0]
+                    if np.isfinite(p) and (best is None or abs(p - px) < best[1]):
+                        best = (k, abs(p - px))
+                return best
+
+            def jump(kind):
+                if not spec:
+                    return
+                sel = ctab.selection()
+                lb, f, yy = spec[int(sel[0]) if sel else 0]
+                lo, hi = sorted(ax.get_xlim())
+                m = np.isfinite(yy) & (f >= lo) & (f <= hi)
+                if not m.any():
+                    return
+                k = int(np.argmax(yy[m]) if kind == "max" else np.argmin(yy[m]))
+                cur["AB".index(v_cur.get())] = float(f[m][k])
+                draw_cur()
+
+            def move_cur(ev):
+                cur[drag["k"]] = float(ax.transData.inverted().transform((ev.x, ev.y))[0])
+                draw_cur()
 
             def compute(*_):
                 ax.clear()
                 tab.delete(*tab.get_children())
                 note["a"] = None
+                spec.clear()
+                cart.clear()
                 sel = list(lbx.curselection()) or [0]
                 t_lo, t_hi = (sorted(self.xy.plotter.ax.get_xlim()) if v_vis.get() else (None, None))
                 try:
@@ -3854,6 +3956,7 @@ def run_gui(path=None):
                     else:
                         yy = ap
                     ax.plot(fp, yy, color=col, lw=1.0, label=lb)
+                    spec.append((lb, np.asarray(fp, dtype=float), np.asarray(yy, dtype=float)))
                     pts = [(res["f0"], res["a0"])] + [(fh, ah) for _, fh, ah in res["harmonics"]]
                     pf = np.array([p[0] for p in pts])
                     pa = np.array([p[1] for p in pts])
@@ -3881,19 +3984,23 @@ def run_gui(path=None):
                         ax.set_ylim(max(ax.get_ylim()[0], ymax - 160), ymax + 5)
                     msg.set(f"{info['samples']} simulator points in the window -> {info['n']} equal steps; "
                             f"window {EngFormatter(unit='s')(info['span'])}, resolution {EngFormatter(unit='Hz')(info['df'])}, "
-                            f"Nyquist {EngFormatter(unit='Hz')(info['fs'] / 2)}.   Click a point for its values. "
+                            f"Nyquist {EngFormatter(unit='Hz')(info['fs'] / 2)}.   Click a point for its values; drag = zoom, wheel = zoom (Ctrl: X only, Shift: Y only); "
+                            "right click = cursors A / B (drag a line to move it).  "
                             "THD is exact when the window holds whole periods (zoom the main graph first).")
                 ax.grid(True, which="both", alpha=0.4)
                 if ax.get_lines():
                     ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0,
                               fontsize=8).set_draggable(True)
                 fig.tight_layout()
-                canvas.draw_idle()
+                for k in (0, 1):
+                    if cur[k] is not None and v_log.get() and cur[k] <= 0:
+                        cur[k] = None
+                draw_cur()
+                tb.update()                                   # forget the old zoom history ...
+                tb.push_current()                             # ... the fresh full view is the Home view
 
-            def click(ev):
-                if ev.inaxes is not ax or ev.button != 1 or str(tb.mode):
-                    return
-                hit = nearest_point(ax, ev.x, ev.y)
+            def annotate_at(px, py):
+                hit = nearest_point(ax, px, py)
                 if hit is None:
                     return
                 label, hx, hy = hit
@@ -3909,7 +4016,97 @@ def run_gui(path=None):
                                         arrowprops=dict(arrowstyle="->"))
                 canvas.draw_idle()
 
-            canvas.mpl_connect("button_press_event", click)
+            def on_press(ev):
+                if str(tb.mode) or ev.x is None or ev.inaxes is not ax:
+                    return
+                if ev.button == 3:                            # right button: place / move a cursor
+                    if cur[0] is None:
+                        drag["k"] = 0
+                    elif cur[1] is None:
+                        drag["k"] = 1
+                    else:
+                        drag["k"] = nearest_cur(ev.x)[0]
+                    move_cur(ev)
+                    return
+                if ev.button != 1:
+                    return
+                st = getattr(getattr(ev, "guiEvent", None), "state", 0)
+                shift = "shift" in (ev.key or "") or (isinstance(st, int) and bool(st & 0x1))
+                near = None if shift else nearest_cur(ev.x)
+                if near and near[1] <= 4:                     # left button on a cursor line: drag it
+                    drag["k"] = near[0]
+                    return
+                rb["s"] = [ev.x, ev.y, None]                  # value marker or rectangle zoom: decided on release
+
+            def on_motion(ev):
+                if drag["k"] is not None and ev.x is not None:
+                    move_cur(ev)
+                    return
+                r = rb["s"]
+                if r is None or ev.x is None:
+                    return
+                x0, y0, patch = r
+                if patch is None and abs(ev.x - x0) < 5 and abs(ev.y - y0) < 5:
+                    return                                    # still a click
+                bb = ax.bbox
+                x1, y1 = min(max(ev.x, bb.x0), bb.x1), min(max(ev.y, bb.y0), bb.y1)
+                inv = ax.transData.inverted()
+                (a0, b0), (a1, b1) = inv.transform((x0, y0)), inv.transform((x1, y1))
+                if patch is None:
+                    from matplotlib.patches import Rectangle
+                    patch = Rectangle((0, 0), 1, 1, fill=True, fc=(0.2, 0.4, 1.0, 0.12), ec="#1f4fd8",
+                                      lw=1.2, ls="--", zorder=100, transform=ax.transData)
+                    ax.add_patch(patch)
+                    r[2] = patch
+                patch.set_xy((min(a0, a1), min(b0, b1)))
+                patch.set_width(abs(a1 - a0))
+                patch.set_height(abs(b1 - b0))
+                canvas.draw_idle()
+
+            def on_release(ev):
+                drag["k"] = None
+                r, rb["s"] = rb["s"], None
+                if r is None:
+                    return
+                x0, y0, patch = r
+                if patch is None:
+                    annotate_at(x0, y0)
+                    return
+                patch.remove()
+                bb = ax.bbox
+                x1 = min(max(ev.x if ev.x is not None else x0, bb.x0), bb.x1)
+                y1 = min(max(ev.y if ev.y is not None else y0, bb.y0), bb.y1)
+                if abs(x1 - x0) < 3 or abs(y1 - y0) < 3:
+                    canvas.draw_idle()
+                    return
+                inv = ax.transData.inverted()
+                (a0, b0), (a1, b1) = inv.transform((x0, y0)), inv.transform((x1, y1))
+                ax.set_xlim(*sorted((a0, a1)))
+                ax.set_ylim(*sorted((b0, b1)))
+                canvas.draw_idle()
+                tb.push_current()                             # Back / Home of the toolbar undo it
+
+            def on_scroll(ev):
+                if ev.inaxes is not ax or ev.xdata is None:
+                    return
+                factor = 0.8 if ev.button == "up" else 1.25
+                st = getattr(getattr(ev, "guiEvent", None), "state", 0)
+                st = st if isinstance(st, int) else 0
+                key = ev.key or ""
+                ctrl = "control" in key or "ctrl" in key or bool(st & 0x4)
+                shift = "shift" in key or bool(st & 0x1)
+                if ctrl and shift:
+                    ctrl = shift = False
+                if not shift:
+                    ax.set_xlim(*zoomed_limits(ax.get_xlim(), ev.xdata, factor, ax.get_xscale() == "log"))
+                if not ctrl:
+                    ax.set_ylim(*zoomed_limits(ax.get_ylim(), ev.ydata, factor, False))
+                canvas.draw_idle()
+
+            canvas.mpl_connect("button_press_event", on_press)
+            canvas.mpl_connect("motion_notify_event", on_motion)
+            canvas.mpl_connect("button_release_event", on_release)
+            canvas.mpl_connect("scroll_event", on_scroll)
             for w in g.winfo_children():
                 if isinstance(w, (ttk.Combobox, ttk.Spinbox)):
                     w.bind("<<ComboboxSelected>>", compute)
