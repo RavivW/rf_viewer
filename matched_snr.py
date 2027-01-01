@@ -117,6 +117,8 @@ class MatchedSnrWindow:
         self.vi = None                                        # (t, v, label)
         self.parse = parse_number or float
         self.runs = []                                        # dicts: label, result
+        self.last = None                                      # files / variables of the previous Add run: offered again
+        self.added = set()                                    # (files, variables, step) already added
         self.win = tk.Toplevel(root)
         self.win.title("Matched filter SNR")
         self.win.geometry("1000x720")
@@ -211,6 +213,9 @@ class MatchedSnrWindow:
                 v["npath"].set(self.cur_path)
             else:
                 v["tpath"].set(self.cur_path)
+        if self.last:                                         # the files chosen last time stay chosen
+            for k in ("tpath", "npath"):
+                v[k].set(self.last[k])
         cbs = {}
         cache = {"data": {}, "vo": None, "en": None}          # loaded files; the VO / noise curves of the chosen variables
         status = tk.StringVar()
@@ -239,18 +244,19 @@ class MatchedSnrWindow:
                     fill(kp, kv)
             ttk.Button(dlg, text="Browse...", command=pick).grid(row=r, column=2)
 
-        def fill(kp, kv):
+        def fill(kp, kv, keep=None):
             try:
                 d = data_of(v[kp].get())
                 nm = self.names(d)
                 cbs[kv]["values"] = nm
                 pref = [n for n in nm if (n.lower() == "v(onoise) [rthz]" or n.lower() == "v(onoise_spectrum) [rthz]")] \
                     if kv == "nvar" else [n for n in nm if n.lower().startswith("v(") and "noise" not in n.lower()]
-                v[kv].set((pref or nm)[0] if nm else "")
+                v[kv].set(keep if keep and (keep in nm or kv == "tvar") else ((pref or nm)[0] if nm else ""))
             except Exception as e:
                 messagebox.showerror("Matched filter SNR", str(e), parent=dlg)
                 return
-            refresh_steps()
+            if keep is None:
+                refresh_steps()
 
         def curves(path, var, expr_ok):
             d = data_of(path)
@@ -275,9 +281,12 @@ class MatchedSnrWindow:
                 status.set(f"VO has {len(vo_c)} steps but the noise has {len(en_c)}: they must be the same number")
                 return
             cache["vo"], cache["en"] = vo_c, en_c
+            base = (v["tpath"].get(), v["tvar"].get(), v["npath"].get(), v["nvar"].get())
             for i, c in enumerate(vo_c):
-                lb.insert("end", f"{i + 1}:  {step_tag(c[0], i)}")
-            lb.selection_set(0, "end")
+                done = (base, i) in self.added
+                lb.insert("end", f"{'[added]  ' if done else ''}{i + 1}:  {step_tag(c[0], i)}")
+                if not done:
+                    lb.selection_set(i)                      # new steps are selected, the ones already added are not
             status.set(f"{len(vo_c)} step(s) in VO, {len(en_c)} in the noise: step i of the VO goes with step i of the noise"
                        if len(en_c) > 1 else f"{len(vo_c)} step(s) in VO, one noise curve for all")
 
@@ -291,7 +300,7 @@ class MatchedSnrWindow:
         lf = ttk.Frame(dlg)
         lf.grid(row=5, column=0, columnspan=3, sticky="we", padx=6)
         sb = ttk.Scrollbar(lf, orient="vertical")
-        lb = tk.Listbox(lf, selectmode="extended", exportselection=False, height=9, yscrollcommand=sb.set)
+        lb = tk.Listbox(lf, selectmode="multiple", exportselection=False, height=9, yscrollcommand=sb.set)
         sb.config(command=lb.yview)
         lb.pack(side="left", fill="both", expand=True)
         sb.pack(side="left", fill="y")
@@ -303,9 +312,10 @@ class MatchedSnrWindow:
             row=6, column=0, columnspan=4, sticky="w", padx=6, pady=2)
         for kp, kv in (("tpath", "tvar"), ("npath", "nvar")):
             if v[kp].get():
-                fill(kp, kv)
+                fill(kp, kv, self.last[kv] if self.last else None)
+        refresh_steps()
 
-        def ok():
+        def ok(close=True):
             try:
                 if cache["vo"] is None:
                     refresh_steps()
@@ -314,16 +324,23 @@ class MatchedSnrWindow:
                 picks = list(lb.curselection())
                 if not picks:
                     raise ValueError("Select at least one step")
-                self.add_curves(v["label"].get().strip(), cache["vo"], cache["en"], picks)
-                dlg.destroy()
+                base = (v["tpath"].get(), v["tvar"].get(), v["npath"].get(), v["nvar"].get())
+                self.add_curves(v["label"].get().strip(), cache["vo"], cache["en"], picks, base)
+                self.added.update((base, i) for i in picks)
+                self.last = {k: v[k].get() for k in ("tpath", "tvar", "npath", "nvar")}
+                if close:
+                    dlg.destroy()
+                else:
+                    refresh_steps()
             except Exception as e:
                 messagebox.showerror("Matched filter SNR", str(e), parent=dlg)
         bt = ttk.Frame(dlg)
         bt.grid(row=7, column=0, columnspan=4, pady=8)
         ttk.Button(bt, text="Add", command=ok).pack(side="left", padx=6)
+        ttk.Button(bt, text="Add and keep open", command=lambda: ok(False)).pack(side="left", padx=6)
         ttk.Button(bt, text="Cancel", command=dlg.destroy).pack(side="left")
 
-    def add_curves(self, label, vo_c, en_c, picks):
+    def add_curves(self, label, vo_c, en_c, picks, key=None):
         """runs for the chosen steps: step i of VO with step i of the noise (or the single noise curve)"""
         if self.vi is None:
             raise ValueError("Load VI first")
@@ -339,7 +356,7 @@ class MatchedSnrWindow:
                     xv = self.parse(xs)
                 except Exception:
                     xv = None
-            self.runs.append(dict(label=name, x=xv, xname=xn.strip(),
+            self.runs.append(dict(label=name, x=xv, xname=xn.strip(), key=(key, i) if key else None,
                                   vo=(np.real(np.asarray(x, float)), np.real(np.asarray(y))),
                                   en=(np.real(np.asarray(en[1], float)), np.abs(np.asarray(en[2])))))
         self.recalc()
@@ -384,8 +401,9 @@ class MatchedSnrWindow:
         return (from_eng(a), from_eng(b))
 
     def remove_run(self):
-        for s in self.tv.selection():
-            self.runs.pop(int(s))
+        for s in sorted(self.tv.selection(), key=int, reverse=True):
+            r = self.runs.pop(int(s))
+            self.added.discard(r.get("key"))
         self.recalc()
 
     def copy_table(self):
