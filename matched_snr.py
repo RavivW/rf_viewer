@@ -476,12 +476,13 @@ class MatchedSnrWindow:
             if n > 50000:
                 n = 50000
             tg = np.linspace(t0, t1, n)
-            cols = [np.interp(tg, t, y, left=np.nan, right=np.nan) for _, t, y in series]
+            zero = self.base_v.get()                           # zero level removed: outside the record = 0, else the end values
+            cols = [np.interp(tg, t, y, left=0.0 if zero else None, right=0.0 if zero else None) for _, t, y in series]
             with open(p1, "w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f, lineterminator="\n")
                 w.writerow(["time"] + [nm for nm, _, _ in series])
                 for i in range(n):
-                    w.writerow([f"{tg[i]:.12g}"] + ["" if np.isnan(c[i]) else f"{c[i]:.9g}" for c in cols])
+                    w.writerow([f"{tg[i]:.12g}"] + [f"{c[i]:.9g}" for c in cols])
             numeric = all(r.get("x") is not None for r in good)
             order = sorted(range(len(good)), key=lambda i: good[i]["x"] if numeric else i)
             xname = (good[0].get("xname") or "x") if numeric else "run"
