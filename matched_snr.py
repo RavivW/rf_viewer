@@ -9,9 +9,11 @@ en : the receiver output noise density (simulated NOISE run, V/sqrt(Hz), one-sid
     N   = sqrt( integral_0^inf en(f)^2 |VIN(f)|^2 df )                [V s]   (matched filter output, noise rms)
     SNR = S / N (voltage ratio),  SNR power = (S / N)^2 = 20 log10(S / N) dB
 
-VIN(f) is the continuous Fourier transform of VIN (units s).  The second result ("whitened") uses the filter
-VIN*(f) / en(f)^2, which is the optimum when the noise is not white; for white noise both are equal.
+VIN(f) is the continuous Fourier transform of VIN (units s).  The second result ("optimum") is the best any linear filter
+could reach with this VO and this noise: SNR^2 = 4 * integral_0^inf |VO(f)|^2 / en(f)^2 df (filter VO*(f) / en(f)^2).
+It is never below the matched-filter result; the difference shows what the filter matched to VI gives away.
 """
+import re
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -30,7 +32,7 @@ def _uniform(t, v, dt, n):
 
 
 def matched_snr(t_vi, vi, t_vo, vo, f_n, en, baseline=True, vo_zero=None):
-    """-> dict(S, N, snr, snr_db, N_w, snr_w, snr_w_db, lag, out_frac, vin_max)"""
+    """-> dict(S, N, snr, snr_db, snr_o, snr_o_db, lag, out_frac, vin_max)"""
     t_vi, vi = np.asarray(t_vi, float), np.asarray(vi, float)
     t_vo, vo = np.asarray(t_vo, float), np.asarray(vo, float)
     f_n, en = np.asarray(f_n, float), np.asarray(en, float)
@@ -83,25 +85,48 @@ def matched_snr(t_vi, vi, t_vo, vo, f_n, en, baseline=True, vo_zero=None):
     S = abs(corr[k])
     lag = (k if k < n // 2 else k - n) * dt
     N = float(np.sqrt(np.trapezoid(e ** 2 * np.abs(x) ** 2, f)))
-    # whitened matched filter H = X* / en^2, up to the highest simulated noise frequency
+    # optimum filter VO* / en^2, up to the highest simulated noise frequency
     band = f <= f_n[-1]                                       # below the first noise point the density is held
     ew = np.maximum(e, 1e-30)
-    g = np.where(band, y * np.conj(x) / ew ** 2, 0.0)
-    corr_w = np.fft.irfft(g, n) / dt
-    Sw = float(np.max(np.abs(corr_w)))
-    Nw = float(np.sqrt(np.trapezoid(np.where(band, np.abs(x) ** 2 / ew ** 2, 0.0), f)))
-    snr_w = Sw / Nw if Nw > 0 else np.nan
+    I = float(np.trapezoid(np.where(band, np.abs(y) ** 2 / ew ** 2, 0.0), f))
+    snr_o = 2.0 * np.sqrt(I)
     sp = np.abs(x[1:]) ** 2
     out = float(np.sum(sp[f[1:] > f_n[-1]]) / np.sum(sp)) if np.sum(sp) > 0 else 0.0
     snr = S / N if N > 0 else np.nan
     db = lambda r: 20 * np.log10(r) if r and r > 0 else np.nan
-    return dict(S=S, N=N, snr=snr, snr_db=db(snr), snr_w=snr_w, snr_w_db=db(snr_w), lag=lag, out_frac=out,
+    return dict(S=S, N=N, snr=snr, snr_db=db(snr), snr_o=snr_o, snr_o_db=db(snr_o), lag=lag, out_frac=out,
                 vin_max=float(top), t_vin=t_vi - t_vi[0], vin=vin, t_vo=t_vo - t_vo[0] + lag, vo=vo)
 
 
 def step_tag(label, i):
     """'V(out) [cd=100n]' -> 'cd=100n';  a curve without a tag -> its number"""
     return label.rsplit("[", 1)[1].rstrip("]") if "[" in label else str(i + 1)
+
+
+_TAGGED = re.compile(r"^(.*) \[([^\[\]]*=[^\[\]]*)\]$")          # 'diffo [FC=100]' -> ('diffo', 'FC=100')
+
+
+def family(all_names, var):
+    """A CSV saved from a .step run has one column per step: 'diffo [FC=100]', 'diffo [FC=110]' ...
+    -> the names of all the columns of the same variable (in file order), or [var] when there is no such family"""
+    m = _TAGGED.match(var)
+    if not m:
+        return [var]
+    fam = [n for n in all_names if (mm := _TAGGED.match(n)) and mm.group(1) == m.group(1)]
+    return fam if len(fam) > 1 else [var]
+
+
+def pair_steps(vo_c, en_c):
+    """for every VO step the index of its noise curve: one noise curve -> all; equal step tags -> by tag; else by number"""
+    if len(en_c) == 1:
+        return [0] * len(vo_c)
+    tv = [step_tag(c[0], i) for i, c in enumerate(vo_c)]
+    te = [step_tag(c[0], i) for i, c in enumerate(en_c)]
+    if len(set(te)) == len(te) and all(t in te for t in tv):
+        return [te.index(t) for t in tv]
+    if len(vo_c) == len(en_c):
+        return list(range(len(vo_c)))
+    raise ValueError(f"VO has {len(vo_c)} steps but the noise has {len(en_c)}, and their step values do not match")
 
 
 def _fmt(v):
@@ -152,7 +177,7 @@ class MatchedSnrWindow:
         ttk.Button(opt, text="Copy table", command=self.copy_table).pack(side="left", padx=4)
         cols = ("label", "S", "N", "snr", "db", "dbw", "note")
         heads = (("label", "Run", 150), ("S", "S [V s]", 90), ("N", "N [V s]", 90), ("snr", "S / N", 80),
-                 ("db", "SNR [dB]", 80), ("dbw", "whitened [dB]", 100), ("note", "Note", 330))
+                 ("db", "SNR [dB]", 80), ("dbw", "optimum [dB]", 100), ("note", "Note", 330))
         fr = ttk.Frame(self.win)
         fr.pack(fill="x", padx=8, pady=4)
         self.tv = ttk.Treeview(fr, columns=cols, show="headings", height=7, selectmode="extended")
@@ -197,7 +222,7 @@ class MatchedSnrWindow:
             xn, cur = self.series(self.vi_data, self.vi_var.get())
             _, x, y = cur[0]
             self.vi = (np.real(np.asarray(x, float)), np.real(np.asarray(y)), self.vi_var.get())
-            self.vi_info.set(f"{len(x)} points, {x[0]:.4g} .. {x[-1]:.4g} s, max {np.max(np.real(y)):.4g}")
+            self.vi_info.set(f"{len(x)} points, {np.nanmin(self.vi[0]):.4g} .. {np.nanmax(self.vi[0]):.4g} s, max {np.nanmax(self.vi[1]):.4g}")
             self.err.set("")
             self.recalc()
         except Exception as e:
@@ -266,7 +291,7 @@ class MatchedSnrWindow:
                 if not (expr_ok and self.evalexpr):
                     raise ValueError(f"{var} is not a variable of the file")
                 var = self.evalexpr(d, var)
-            return self.series(d, var)[1]
+            return self.step_curves(d, var)
 
         def refresh_steps():
             cache["vo"] = cache["en"] = None
@@ -279,8 +304,10 @@ class MatchedSnrWindow:
             except Exception as e:
                 status.set(str(e))
                 return
-            if len(en_c) not in (1, len(vo_c)):
-                status.set(f"VO has {len(vo_c)} steps but the noise has {len(en_c)}: they must be the same number")
+            try:
+                pair_steps(vo_c, en_c)
+            except ValueError as e:
+                status.set(str(e))
                 return
             cache["vo"], cache["en"] = vo_c, en_c
             base = (v["tpath"].get(), v["tvar"].get(), v["npath"].get(), v["nvar"].get())
@@ -289,8 +316,8 @@ class MatchedSnrWindow:
                 lb.insert("end", f"{'[added]  ' if done else ''}{i + 1}:  {step_tag(c[0], i)}")
                 if not done:
                     lb.selection_set(i)                      # new steps are selected, the ones already added are not
-            status.set(f"{len(vo_c)} step(s) in VO, {len(en_c)} in the noise: step i of the VO goes with step i of the noise"
-                       if len(en_c) > 1 else f"{len(vo_c)} step(s) in VO, one noise curve for all")
+            status.set(f"{len(vo_c)} step(s) in VO, {len(en_c)} in the noise: each VO step goes with the noise step of the same "
+                       "value (or the same number)" if len(en_c) > 1 else f"{len(vo_c)} step(s) in VO, one noise curve for all")
 
         ttk.Label(dlg, text="Label (blank = the step values)").grid(row=0, column=0, sticky="w", padx=6, pady=3)
         ttk.Entry(dlg, textvariable=v["label"], width=20).grid(row=0, column=1, sticky="w", padx=4)
@@ -346,9 +373,10 @@ class MatchedSnrWindow:
         """runs for the chosen steps: step i of VO with step i of the noise (or the single noise curve)"""
         if self.vi is None:
             raise ValueError("Load VI first")
+        pair = pair_steps(vo_c, en_c)
         for i in picks:
             lb_, x, y = vo_c[i]
-            en = en_c[0] if len(en_c) == 1 else en_c[i]
+            en = en_c[pair[i]]
             tag = step_tag(lb_, i) if len(vo_c) > 1 else ""
             name = (f"{label} {tag}".strip() if label else tag) or str(len(self.runs) + 1)
             xv, xn = None, ""
@@ -363,14 +391,24 @@ class MatchedSnrWindow:
                                   en=(np.real(np.asarray(en[1], float)), np.abs(np.asarray(en[2])))))
         self.recalc()
 
+    def step_curves(self, d, var):
+        """the steps of a variable: the curves of a .step run, or the columns 'name [tag=value]' of a CSV saved from one"""
+        names = self.names(d)
+        fam = family(names, var)
+        if len(fam) == 1:
+            return self.series(d, var)[1]
+        out = []
+        for n in fam:
+            c = self.series(d, n)[1]
+            out.append((n, c[0][1], c[0][2]))
+        return out
+
     def compute_run(self, label, tpath, tvar, npath, nvar):
         """all steps of one VO / noise pair (kept for scripts)"""
         td, nd = self.loader(tpath), self.loader(npath)
         if tvar not in td.deps:
             tvar = self.evalexpr(td, tvar)
-        vo_c, en_c = self.series(td, tvar)[1], self.series(nd, nvar)[1]
-        if len(en_c) not in (1, len(vo_c)):
-            raise ValueError(f"VO has {len(vo_c)} curves but the noise has {len(en_c)}")
+        vo_c, en_c = self.step_curves(td, tvar), self.step_curves(nd, nvar)
         self.add_curves(label, vo_c, en_c, list(range(len(vo_c))))
 
     def recalc(self):
@@ -391,7 +429,7 @@ class MatchedSnrWindow:
                 errs.append(f"{r['label']}: {e}")
             res = r["res"] or {}
             self.tv.insert("", "end", iid=str(i), values=(r["label"], _fmt(res.get("S")), _fmt(res.get("N")),
-                           _fmt(res.get("snr")), _fmt(res.get("snr_db")), _fmt(res.get("snr_w_db")), note))
+                           _fmt(res.get("snr")), _fmt(res.get("snr_db")), _fmt(res.get("snr_o_db")), note))
         self.err.set("; ".join(errs))
         self.draw()
 
@@ -413,10 +451,10 @@ class MatchedSnrWindow:
         self.recalc()
 
     def copy_table(self):
-        lines = ["Run\tS [V s]\tN [V s]\tS/N\tSNR [dB]\twhitened [dB]"]
+        lines = ["Run\tS [V s]\tN [V s]\tS/N\tSNR [dB]\toptimum [dB]"]
         for r in self.runs:
             s = r.get("res") or {}
-            lines.append("\t".join([r["label"]] + [_fmt(s.get(k)) for k in ("S", "N", "snr", "snr_db", "snr_w_db")]))
+            lines.append("\t".join([r["label"]] + [_fmt(s.get(k)) for k in ("S", "N", "snr", "snr_db", "snr_o_db")]))
         self.win.clipboard_clear()
         self.win.clipboard_append("\n".join(lines))
 
@@ -450,8 +488,8 @@ class MatchedSnrWindow:
                     ax2.set_xticklabels([r["label"] for r in good])
             o = np.argsort(xs)
             xs = np.asarray(xs)[o]
-            ax2.plot(xs, [good[i]["res"]["snr_db"] for i in o], "o-", label="matched filter")
-            ax2.plot(xs, [good[i]["res"]["snr_w_db"] for i in o], "s--", label="whitened")
+            ax2.plot(xs, [good[i]["res"]["snr_db"] for i in o], "o-", label="matched to VI")
+            ax2.plot(xs, [good[i]["res"]["snr_o_db"] for i in o], "s--", label="optimum (filter matched to VO and the noise)")
             ax2.set_ylabel("SNR (power) [dB]")
             if all(r.get("x") is not None for r in good):
                 ax2.xaxis.set_major_formatter(EngFormatter())

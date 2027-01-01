@@ -37,7 +37,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Eye from complex S21: tick 1-4 S21 curves and press "Eye diagram..." (PRBS7...31 NRZ / PAM4 pattern, TDECQ / TDEC, OMA and ER); needs `eye_s21.py` and scipy
 - Circuit names (`CIRCUIT_NAMES` in `rf_viewer.py`) rename the traces of the compared circuits; `--compare` lists only the dB S21 / S11 of the circuits
 - Command line: `rf_viewer.py file --select "S21_out,V(out)"` ticks those variables on open; `--compare` as above
-- Matched filter SNR ("Matched filter SNR..."): VI (ideal pulse, CSV) + VO (TRAN) + receiver noise density (NOISE, V/sqrt(Hz)) -> S, N, SNR in dB per run (a .step file gives one run per step), also the whitened (colored-noise) matched filter; needs `matched_snr.py`
+- Matched filter SNR ("Matched filter SNR..."): VI (ideal pulse, CSV) + VO (TRAN) + receiver noise density (NOISE, V/sqrt(Hz)) -> S, N, SNR in dB per run (a .step file gives one run per step), plus the optimum SNR (filter matched to VO and the noise) as a reference; CSV files saved from a .step run (columns `name [FC=100]`) work too; needs `matched_snr.py`
 - FFT of TRAN data with windows and THD
 - Port loads (R, L, C) on S-parameter files, separate S / Y / Z graphs
 - Save selected variables (including Math results) as CSV: "Save selected as CSV..." under the variable list
