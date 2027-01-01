@@ -39,6 +39,7 @@ tkinter comes with the normal Python installer. Keep `rf_viewer.ico` next to the
 - Command line: `rf_viewer.py file --select "S21_out,V(out)"` ticks those variables on open; `--compare` as above
 - Matched filter SNR ("Matched filter SNR..."): VI (ideal pulse, CSV) + VO (TRAN) + receiver noise density (NOISE, V/sqrt(Hz)) -> S, N, SNR in dB per run (a .step file gives one run per step), plus the optimum SNR (filter matched to VO and the noise) as a reference; "Save graphs as CSV..." writes one CSV per graph; CSV files saved from a .step run (columns `name [FC=100]`) work too; needs `matched_snr.py`
 - FFT of TRAN data with windows and THD (zoom, and cursors A / B with a value table)
+- CSV files whose X column is time are recognised from the header (`Time`, `t (ns)`, a units line such as `second`), or choose the unit in "X unit (CSV)" (s / ms / us / ns / ps); they get the TRAN tools (FFT, measurements table, eye)
 - Port loads (R, L, C) on S-parameter files, separate S / Y / Z graphs
 - Save selected variables (including Math results) as CSV: "Save selected as CSV..." under the variable list
 - Live files: Reload, or "Auto reload" while the simulator is writing

@@ -112,7 +112,7 @@ import os
 import re
 import sys
 
-VERSION = "2027-01-01 a"      # raise on every change; shown in the window title
+VERSION = "2027-01-01 b"      # raise on every change; shown in the window title
 
 import numpy as np
 
@@ -134,7 +134,10 @@ def rf_family(name):
     base = base.rsplit(".", 1)[-1]
     m = _FAMILY_RE.match(base)
     return m.group(1).upper() if m else None
-X_UNITS = {"Auto": None, "Hz": 1.0, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9, "THz": 1e12}
+X_TIME = {"s": 1.0, "ms": 1e-3, "us": 1e-6, "ns": 1e-9, "ps": 1e-12}          # CSV X column is time in this unit
+X_UNITS = {"Auto": None, "Hz": 1.0, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9, "THz": 1e12, **X_TIME}
+_TIME_WORDS = {"s": "s", "sec": "s", "secs": "s", "second": "s", "seconds": "s", "ms": "ms", "us": "us",
+               "\u00b5s": "us", "\u03bcs": "us", "ns": "ns", "ps": "ps"}
 
 _UNS = r"(?:\d+\.?\d*|\.\d+|nan|inf)(?:[eE][+-]?\d+)?"
 _CPLX = re.compile(rf"^([+-]?{_UNS})([+-])j({_UNS})$", re.IGNORECASE)
@@ -602,6 +605,11 @@ def parse_csv(path, x_unit="Auto"):
         counts[len(r)] = counts.get(len(r), 0) + 1
     ncols = max(counts, key=counts.get)
     rows = [r for r in rows if len(r) == ncols]
+    units_row = None
+    if header and rows and not any(_is_num(t) for t in rows[0]):        # a second header line with units: "second,Volt"
+        units_row, rows = rows[0], rows[1:]
+        if not rows:
+            raise ValueError("The file contains a header but no data rows.")
 
     names = [f"col{j + 1}" for j in range(ncols)]
     if header:
@@ -622,16 +630,24 @@ def parse_csv(path, x_unit="Auto"):
     xraw = names[xi]
     m = _UNIT_RE.search(xraw)
     is_freq = bool(re.search(r"(?i)freq", xraw)) or m is not None or xraw.strip().lower() == "f"
-    if x_unit == "Auto":
-        mult = _UNIT_MULT[m.group(1).lower()] if m else 1.0
+    tunit = x_unit if x_unit in X_TIME else None                        # chosen in "X unit (CSV)": time in s / ms / us / ns / ps
+    if tunit is None and x_unit == "Auto" and not is_freq:              # time recognised from the header: "Time", "t (ns)", "second"
+        mt = re.search(r"[\[(]\s*(s|ms|us|\u00b5s|\u03bcs|ns|ps)\s*[\])]\s*$", xraw.strip(), re.I)
+        ut = units_row[xi].strip().strip("[]() ").lower() if units_row and xi < len(units_row) else ""
+        if mt:
+            tunit = _TIME_WORDS[mt.group(1).lower()]
+        elif ut in _TIME_WORDS:
+            tunit = _TIME_WORDS[ut]
+        elif re.match(r"(?i)^(time|t)\b", xraw.strip()):
+            tunit = "s"
+    if tunit:
+        mult, xname = X_TIME[tunit], "time"
     else:
-        mult = X_UNITS[x_unit]
-    if is_freq or x_unit != "Auto":
-        xname = "frequency"
-    elif re.match(r"(?i)^(time|t)\b", xraw.strip()):
-        xname = "time"
-    else:
-        xname = xraw
+        if x_unit == "Auto":
+            mult = _UNIT_MULT[m.group(1).lower()] if m else 1.0
+        else:
+            mult = X_UNITS[x_unit]
+        xname = "frequency" if (is_freq or x_unit != "Auto") else xraw
     x = np.real(cols[xi]) * mult
 
     data = QucsData()
