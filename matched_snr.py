@@ -148,18 +148,20 @@ class MatchedSnrWindow:
         ttk.Label(opt, text="s (empty = first 5 %)").pack(side="left")
         ttk.Button(opt, text="Add run...", command=self.add_run).pack(side="left", padx=(20, 4))
         ttk.Button(opt, text="Remove", command=self.remove_run).pack(side="left")
+        ttk.Button(opt, text="Select all runs", command=self.select_all).pack(side="left", padx=4)
         ttk.Button(opt, text="Copy table", command=self.copy_table).pack(side="left", padx=4)
         cols = ("label", "S", "N", "snr", "db", "dbw", "note")
         heads = (("label", "Run", 150), ("S", "S [V s]", 90), ("N", "N [V s]", 90), ("snr", "S / N", 80),
                  ("db", "SNR [dB]", 80), ("dbw", "whitened [dB]", 100), ("note", "Note", 330))
         fr = ttk.Frame(self.win)
         fr.pack(fill="x", padx=8, pady=4)
-        self.tv = ttk.Treeview(fr, columns=cols, show="headings", height=7, selectmode="browse")
+        self.tv = ttk.Treeview(fr, columns=cols, show="headings", height=7, selectmode="extended")
         for c, t, w in heads:
             self.tv.heading(c, text=t)
             self.tv.column(c, width=w, anchor="w" if c in ("label", "note") else "e")
         self.tv.pack(fill="x")
         self.tv.bind("<<TreeviewSelect>>", lambda e: self.draw())
+        self.tv.bind("<Control-a>", lambda e: (self.select_all(), "break")[1])
         self.err = tk.StringVar()
         ttk.Label(self.win, textvariable=self.err, foreground="#c00000", justify="left").pack(anchor="w", padx=8)
         self.fig = Figure(figsize=(8, 5), dpi=100)
@@ -400,6 +402,10 @@ class MatchedSnrWindow:
         from_eng = self.parse
         return (from_eng(a), from_eng(b))
 
+    def select_all(self):
+        self.tv.selection_set(self.tv.get_children())
+        self.draw()
+
     def remove_run(self):
         for s in sorted(self.tv.selection(), key=int, reverse=True):
             r = self.runs.pop(int(s))
@@ -417,17 +423,18 @@ class MatchedSnrWindow:
     def draw(self):
         self.fig.clear()
         good = [r for r in self.runs if r.get("res")]
-        sel = self.tv.selection()
-        cur = self.runs[int(sel[0])] if sel and self.runs[int(sel[0])].get("res") else (good[-1] if good else None)
+        sel = [int(i) for i in self.tv.selection() if self.runs[int(i)].get("res")]
+        curs = [self.runs[i] for i in sel] or good[-1:]          # the marked runs, else the last one
         ax1 = self.fig.add_subplot(211)
         ax2 = self.fig.add_subplot(212)
-        if cur:
-            res = cur["res"]
-            ax1.plot(res["t_vin"], res["vin"], label="VIN (normalised VI)")
-            ax1.plot(res["t_vo"], res["vo"] / np.max(np.abs(res["vo"])) if np.max(np.abs(res["vo"])) else res["vo"],
-                     label=f"VO / max, run {cur['label']} (shifted by the lag)")
-            ax1.set_xlabel("time [s]")
-            ax1.legend(fontsize=8)
+        if curs:
+            ax1.plot(curs[0]["res"]["t_vin"], curs[0]["res"]["vin"], "k", lw=1.5, label="VIN (normalised VI)")
+            for cur in curs:
+                res = cur["res"]
+                m = np.max(np.abs(res["vo"]))
+                ax1.plot(res["t_vo"], res["vo"] / m if m else res["vo"], label=f"VO / max, {cur['label']}")
+            ax1.set_xlabel("time [s]   (VO shifted by the lag of each run)")
+            ax1.legend(fontsize=7, ncol=2 if len(curs) > 6 else 1)
             ax1.grid(True, alpha=0.3)
         if good:
             xlabel = "run"
