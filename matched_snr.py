@@ -13,6 +13,7 @@ VIN(f) is the continuous Fourier transform of VIN (units s).  The second result 
 could reach with this VO and this noise: SNR^2 = 4 * integral_0^inf |VO(f)|^2 / en(f)^2 df (filter VO*(f) / en(f)^2).
 It is never below the matched-filter result; the difference shows what the filter matched to VI gives away.
 """
+import csv
 import re
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -175,6 +176,7 @@ class MatchedSnrWindow:
         ttk.Button(opt, text="Remove", command=self.remove_run).pack(side="left")
         ttk.Button(opt, text="Select all runs", command=self.select_all).pack(side="left", padx=4)
         ttk.Button(opt, text="Copy table", command=self.copy_table).pack(side="left", padx=4)
+        ttk.Button(opt, text="Save graphs as CSV...", command=self.save_graphs).pack(side="left", padx=4)
         cols = ("label", "S", "N", "snr", "db", "dbw", "note")
         heads = (("label", "Run", 150), ("S", "S [V s]", 90), ("N", "N [V s]", 90), ("snr", "S / N", 80),
                  ("db", "SNR [dB]", 80), ("dbw", "optimum [dB]", 100), ("note", "Note", 330))
@@ -440,6 +442,61 @@ class MatchedSnrWindow:
         from_eng = self.parse
         return (from_eng(a), from_eng(b))
 
+    def shown_runs(self):
+        """the runs of the top graph: the marked ones, else the last one"""
+        sel = [int(i) for i in self.tv.selection() if self.runs[int(i)].get("res")]
+        good = [r for r in self.runs if r.get("res")]
+        return [self.runs[i] for i in sel] or good[-1:]
+
+    def save_graphs(self):
+        """two CSV files, one per graph: <name>_pulses.csv (VIN and the VO of the runs shown, on one time axis) and
+        <name>_snr.csv (the SNR graph: one row per run)"""
+        good = [r for r in self.runs if r.get("res")]
+        if not good:
+            messagebox.showinfo("Matched filter SNR", "Nothing to save yet: add a run first.", parent=self.win)
+            return
+        p = filedialog.asksaveasfilename(parent=self.win, title="Base name of the two CSV files", defaultextension=".csv",
+                                         initialfile="matched_snr.csv", filetypes=[("CSV", "*.csv")])
+        if not p:
+            return
+        base = p[:-4] if p.lower().endswith(".csv") else p
+        p1, p2 = base + "_pulses.csv", base + "_snr.csv"
+        try:
+            curs = self.shown_runs()
+            series = [("VIN", curs[0]["res"]["t_vin"], curs[0]["res"]["vin"])]
+            for r in curs:
+                m = np.max(np.abs(r["res"]["vo"])) or 1.0
+                series.append((f"VO/max [{r['label']}]", r["res"]["t_vo"], r["res"]["vo"] / m))
+            t0 = min(float(np.min(t)) for _, t, _ in series)
+            t1 = max(float(np.max(t)) for _, t, _ in series)
+            dt = min(float(np.median(np.diff(t))) for _, t, _ in series)
+            n = int(round((t1 - t0) / dt)) + 1
+            if n > 50000:
+                n = 50000
+            tg = np.linspace(t0, t1, n)
+            cols = [np.interp(tg, t, y, left=np.nan, right=np.nan) for _, t, y in series]
+            with open(p1, "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f, lineterminator="\n")
+                w.writerow(["time"] + [nm for nm, _, _ in series])
+                for i in range(n):
+                    w.writerow([f"{tg[i]:.12g}"] + ["" if np.isnan(c[i]) else f"{c[i]:.9g}" for c in cols])
+            numeric = all(r.get("x") is not None for r in good)
+            order = sorted(range(len(good)), key=lambda i: good[i]["x"] if numeric else i)
+            xname = (good[0].get("xname") or "x") if numeric else "run"
+            with open(p2, "w", encoding="utf-8", newline="") as f:
+                if not numeric:
+                    for i, k in enumerate(order, 1):
+                        f.write(f"# run {i} = {good[k]['label']}\n")
+                w = csv.writer(f, lineterminator="\n")
+                w.writerow([xname, "SNR_dB", "optimum_dB", "S_Vs", "N_Vs", "lag_s"])
+                for i, k in enumerate(order, 1):
+                    r = good[k]["res"]
+                    w.writerow([f"{good[k]['x']:.10g}" if numeric else i] + [f"{r[q]:.10g}" for q in ("snr_db", "snr_o_db", "S", "N", "lag")])
+        except Exception as e:
+            messagebox.showerror("Matched filter SNR", str(e), parent=self.win)
+            return
+        messagebox.showinfo("Matched filter SNR", f"Saved:\n{p1}\n{p2}", parent=self.win)
+
     def select_all(self):
         self.tv.selection_set(self.tv.get_children())
         self.draw()
@@ -461,8 +518,7 @@ class MatchedSnrWindow:
     def draw(self):
         self.fig.clear()
         good = [r for r in self.runs if r.get("res")]
-        sel = [int(i) for i in self.tv.selection() if self.runs[int(i)].get("res")]
-        curs = [self.runs[i] for i in sel] or good[-1:]          # the marked runs, else the last one
+        curs = self.shown_runs()
         ax1 = self.fig.add_subplot(211)
         ax2 = self.fig.add_subplot(212)
         if curs:
