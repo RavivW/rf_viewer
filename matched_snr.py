@@ -172,11 +172,13 @@ class MatchedSnrWindow:
             if var is self.z0:
                 ttk.Label(opt, text="to").pack(side="left")
         ttk.Label(opt, text="s (empty = first 5 %)").pack(side="left")
-        ttk.Button(opt, text="Add run...", command=self.add_run).pack(side="left", padx=(20, 4))
-        ttk.Button(opt, text="Remove", command=self.remove_run).pack(side="left")
-        ttk.Button(opt, text="Select all runs", command=self.select_all).pack(side="left", padx=4)
-        ttk.Button(opt, text="Copy table", command=self.copy_table).pack(side="left", padx=4)
-        ttk.Button(opt, text="Save graphs as CSV...", command=self.save_graphs).pack(side="left", padx=4)
+        btn = ttk.Frame(self.win)                             # the buttons in a row of their own: the window may be narrow
+        btn.pack(fill="x", padx=8, pady=2)
+        ttk.Button(btn, text="Add run...", command=self.add_run).pack(side="left", padx=(0, 4))
+        ttk.Button(btn, text="Remove", command=self.remove_run).pack(side="left")
+        ttk.Button(btn, text="Select all runs", command=self.select_all).pack(side="left", padx=4)
+        ttk.Button(btn, text="Copy table", command=self.copy_table).pack(side="left", padx=4)
+        ttk.Button(btn, text="Save graphs as CSV...", command=self.save_graphs).pack(side="left", padx=4)
         cols = ("label", "S", "N", "snr", "db", "dbw", "note")
         heads = (("label", "Run", 150), ("S", "S [V s]", 90), ("N", "N [V s]", 90), ("snr", "S / N", 80),
                  ("db", "SNR [dB]", 80), ("dbw", "optimum [dB]", 100), ("note", "Note", 330))
