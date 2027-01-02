@@ -21,7 +21,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.ticker import EngFormatter
 
-VERSION = "2027-01-02 a"
+VERSION = "2027-01-02 b"
 
 _SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "meg": 1e6, "g": 1e9, "t": 1e12}
 _NUM = re.compile(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(meg|mil|[fpnuµmkgt])?[a-z]*\s*$", re.I)
@@ -335,13 +335,13 @@ class CsvTool:
         pf.pack(fill="x", pady=4)
         r = ttk.Frame(pf)
         r.pack(fill="x", padx=3, pady=3)
-        ttk.Label(r, text="at start").pack(side="left")
+        ttk.Label(r, text="before").pack(side="left")
         ttk.Entry(r, textvariable=self.pad0_v, width=8).pack(side="left", padx=2)
-        ttk.Label(r, text="at end").pack(side="left")
+        ttk.Label(r, text="after").pack(side="left")
         ttk.Entry(r, textvariable=self.pad1_v, width=8).pack(side="left", padx=2)
         ttk.Label(r, text="step").pack(side="left")
         ttk.Entry(r, textvariable=self.step_v, width=7).pack(side="left", padx=2)
-        ttk.Button(pf, text="Add zeros (durations in s; empty step = the file's step; the start zeros go before the old start)", command=self.do_pad).pack(fill="x", padx=3, pady=2)
+        ttk.Button(pf, text="Add zeros: before = duration of zeros in front of the graph, after = at its end (s, e.g. 10n); empty step = the file's step", command=self.do_pad).pack(fill="x", padx=3, pady=2)
         ttk.Button(left, text="Undo", command=self.undo).pack(fill="x", pady=2)
 
         sv = ttk.LabelFrame(left, text="Save (time starts at 0)")
@@ -617,7 +617,7 @@ class CsvTool:
             a = parse_number(self.pad0_v.get()) if self.pad0_v.get().strip() else 0.0
             b = parse_number(self.pad1_v.get()) if self.pad1_v.get().strip() else 0.0
             if a <= 0 and b <= 0:
-                raise ValueError("Give a duration for the start and / or the end")
+                raise ValueError("Give the duration of the zeros: 'before' = in front of the first point, 'after' = behind the last point (e.g. 10n). These are durations, not times.")
             step = parse_number(self.step_v.get()) if self.step_v.get().strip() else None
             t, y = pad_zeros(G["t"], G["y"], a, b, step)
             G["t"], G["y"] = t, y                      # the time is NOT shifted: zeros added at the start sit before the old first time
